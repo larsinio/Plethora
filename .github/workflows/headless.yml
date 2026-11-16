@@ -1,0 +1,228 @@
+name: Headless build
+
+# Fork-only automation (larsinio/Plethora). Never part of a PR upstream: this
+# file lives on the fork's main, and the code it builds lives on `headless`.
+#
+# Every Monday it replays the `headless` branch onto upstream's latest main,
+# builds plethora-headless.exe, smoke-tests it against a fresh library, and
+# publishes it as a release, so the machine that runs it only ever downloads.
+# Nothing is published when the build or the smoke test fails, or when neither
+# upstream nor `headless` has moved since the last release.
+#
+#   gh workflow run headless.yml --repo larsinio/Plethora
+#   gh workflow run headless.yml --repo larsinio/Plethora -f upstream_ref=v3.9.0
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream branch or tag to build on"
+        required: false
+        default: main
+      force_release:
+        description: "Publish even if nothing changed since the last release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: headless-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/melpomenex/Plethora.git
+  HEADLESS_BRANCH: headless
+  PROFILE: package-fast
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out the headless branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEADLESS_BRANCH }}
+          fetch-depth: 0
+
+      - name: Replay headless onto upstream
+        id: rebase
+        run: |
+          $ref = '${{ inputs.upstream_ref }}'
+          if (-not $ref) { $ref = 'main' }
+          git config user.name "headless-ci"
+          git config user.email "actions@github.com"
+          git remote add upstream $env:UPSTREAM_URL
+          git fetch --no-tags upstream "+refs/heads/*:refs/remotes/upstream/*"
+          git fetch --tags upstream
+          $base = git rev-parse --verify --quiet "upstream/$ref"
+          if (-not $base) { $base = git rev-parse --verify --quiet "refs/tags/$ref" }
+          if (-not $base) { throw "upstream ref '$ref' not found" }
+          $headless = git rev-parse HEAD
+          git rebase $base
+          if ($LASTEXITCODE -ne 0) {
+            $conflicts = git diff --name-only --diff-filter=U
+            git rebase --abort
+            "## Rebase onto upstream $ref failed`n`nConflicts in:`n" + (($conflicts | ForEach-Object { "- ``$_``" }) -join "`n") +
+              "`n`nResolve on the ``headless`` branch locally: ``git rebase upstream/$ref``." | Out-File $env:GITHUB_STEP_SUMMARY -Append
+            exit 1
+          }
+          $version = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $toolchain = (Select-String -Path src-tauri/rust-toolchain.toml -Pattern 'channel = "(.+)"').Matches.Groups[1].Value
+          "upstream_sha=$base" >> $env:GITHUB_OUTPUT
+          "headless_sha=$headless" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "toolchain=$toolchain" >> $env:GITHUB_OUTPUT
+          "Building headless ``$($headless.Substring(0,8))`` on upstream $ref ``$($base.Substring(0,8))`` (Plethora $version, Rust $toolchain)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Skip if this pair was already released
+        id: seen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $key = "upstream ${{ steps.rebase.outputs.upstream_sha }} + headless ${{ steps.rebase.outputs.headless_sha }}"
+          $bodies = gh release list --repo $env:GITHUB_REPOSITORY --limit 20 --json tagName --jq '.[].tagName' |
+            Where-Object { $_ -like 'headless-*' } |
+            ForEach-Object { gh release view $_ --repo $env:GITHUB_REPOSITORY --json body --jq .body }
+          $already = [bool]($bodies | Select-String -SimpleMatch $key)
+          if ($already -and '${{ inputs.force_release }}' -ne 'true') {
+            "skip=true" >> $env:GITHUB_OUTPUT
+            "Nothing changed since the last release ($key). No build." | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+          "key=$key" >> $env:GITHUB_OUTPUT
+
+      - name: Exclude the workspace from Windows Defender
+        if: steps.seen.outputs.skip != 'true'
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
+
+      - name: Rust ${{ steps.rebase.outputs.toolchain }}
+        if: steps.seen.outputs.skip != 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rebase.outputs.toolchain }}
+
+      - name: Rust cache
+        if: steps.seen.outputs.skip != 'true'
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: headless
+
+      # tauri-build copies every bundle resource and fails on a missing one.
+      # The headless binary uses none of them (they are the transcription/TTS
+      # runtimes and the MSIX identity package that upstream's release job
+      # builds first), so empty stand-ins satisfy the build.
+      - name: Stand-ins for bundle resources
+        if: steps.seen.outputs.skip != 'true'
+        working-directory: src-tauri
+        run: |
+          $sources = foreach ($file in 'tauri.conf.json', 'tauri.windows.conf.json') {
+            $resources = (Get-Content $file -Raw | ConvertFrom-Json).bundle.resources
+            if ($resources -is [array]) { $resources }
+            elseif ($resources) { $resources.PSObject.Properties.Name }
+          }
+          foreach ($src in $sources) {
+            if ($src.Contains('*')) {
+              $dir = Split-Path $src -Parent
+              New-Item -ItemType Directory -Force $dir | Out-Null
+              if (-not (Get-ChildItem $dir -File -ErrorAction SilentlyContinue)) {
+                New-Item -ItemType File (Join-Path $dir 'placeholder.txt') | Out-Null
+              }
+            } elseif (-not (Test-Path $src)) {
+              New-Item -ItemType Directory -Force (Split-Path $src -Parent) | Out-Null
+              New-Item -ItemType File $src | Out-Null
+              "stand-in: $src"
+            }
+          }
+
+      - name: Build plethora-headless
+        if: steps.seen.outputs.skip != 'true'
+        working-directory: src-tauri
+        env:
+          RUST_MIN_STACK: "33554432"
+          CARGO_BUILD_JOBS: "4"
+        run: cargo build --profile $env:PROFILE --bin plethora-headless
+
+      - name: Smoke test against a fresh library
+        if: steps.seen.outputs.skip != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "src-tauri/target/$env:PROFILE/plethora-headless.exe"
+          $db = Join-Path $env:RUNNER_TEMP 'smoke/plethora.db'
+
+          function Invoke-Headless([string[]]$argv, [int]$expect = 0) {
+            $out = & $exe --db $db @argv
+            if ($LASTEXITCODE -ne $expect) { throw "plethora-headless $argv exited $LASTEXITCODE (expected $expect)" }
+            return ($out -join "`n")
+          }
+
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "--help exited $LASTEXITCODE" }
+
+          # A fresh library: every migration runs.
+          $status = Invoke-Headless @('status') | ConvertFrom-Json
+          if ($status.documents -ne 0 -or $status.feeds.active -ne 0) { throw "fresh library is not empty" }
+
+          # MCP over stdio: initialize, a notification (no reply), list, call.
+          $requests = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_statistics","arguments":{}}}'
+          )
+          $replies = @($requests | & $exe --db $db mcp | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+          if ($replies.Count -ne 3) { throw "expected 3 MCP replies, got $($replies.Count)" }
+          $tools = $replies[1].result.tools
+          if ($tools.Count -lt 10) { throw "only $($tools.Count) MCP tools listed" }
+          if (@($tools | Where-Object { -not $_.inputSchema }).Count) { throw "a tool has no inputSchema" }
+          if ($replies[2].result.isError) { throw "get_statistics failed: $($replies[2].result.content[0].text)" }
+
+          # Feeds: subscribe to a feed GitHub itself serves, then refresh.
+          $feedUrl = "https://github.com/$env:GITHUB_REPOSITORY/commits/main.atom"
+          $added = Invoke-Headless @('feeds', 'add', $feedUrl, '--queue') | ConvertFrom-Json
+          if (-not $added.id) { throw "feeds add returned no id" }
+          $refresh = Invoke-Headless @('run', 'refresh-feeds', '--force') | ConvertFrom-Json
+          if ($refresh.failed.Count) { throw "refresh failed: $($refresh.failed | ConvertTo-Json -Compress)" }
+          $status = Invoke-Headless @('status') | ConvertFrom-Json
+          if ($status.feeds.active -ne 1 -or -not $status.feeds.last_fetch) { throw "feed was not recorded as fetched" }
+
+          "Smoke test passed: $($tools.Count) MCP tools, $($added.articles_added) articles from the test feed." |
+            Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Publish release
+        if: steps.seen.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $up = '${{ steps.rebase.outputs.upstream_sha }}'
+          $hl = '${{ steps.rebase.outputs.headless_sha }}'
+          $tag = "headless-$((Get-Date).ToUniversalTime().ToString('yyyy.MM.dd'))-$($up.Substring(0,7))-$($hl.Substring(0,7))"
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item "src-tauri/target/$env:PROFILE/plethora-headless.exe" $dist
+          $hash = (Get-FileHash "$dist/plethora-headless.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  plethora-headless.exe" | Out-File "$dist/plethora-headless.exe.sha256" -Encoding ascii
+          $notes = @"
+          plethora-headless for Windows x64, built on Plethora ${{ steps.rebase.outputs.version }}.
+
+          ${{ steps.seen.outputs.key }}
+
+          - upstream: https://github.com/melpomenex/Plethora/commit/$up
+          - headless: https://github.com/$env:GITHUB_REPOSITORY/commit/$hl
+          - build: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
+          - sha256: $hash
+          "@
+          gh release create $tag "$dist/plethora-headless.exe" "$dist/plethora-headless.exe.sha256" `
+            --repo $env:GITHUB_REPOSITORY --target $hl --title "plethora-headless $tag" --notes $notes --latest
+          "Published [$tag]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/tag/$tag)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
