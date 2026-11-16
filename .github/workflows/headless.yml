@@ -242,6 +242,10 @@ jobs:
 
           "Smoke test passed: $($tools.Count) MCP tools, $($added.articles_added) articles from the test feed$httpNote." |
             Out-File $env:GITHUB_STEP_SUMMARY -Append
+          # The runner ends a pwsh step with the last native exit code, and the
+          # last check above deliberately makes the exe exit 1. Every failure
+          # path threw already, so reaching here is a pass.
+          exit 0
 
       - name: Publish release
         if: steps.seen.outputs.skip != 'true'
