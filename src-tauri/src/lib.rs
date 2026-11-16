@@ -42,6 +42,8 @@ mod ocr;
 // directly without a Tauri runtime.
 pub mod mobile;
 pub mod pdf;
+// Fork: windowless entry point (see src/headless/mod.rs and src/bin/plethora-headless.rs).
+pub mod headless;
 mod plethora_auth;
 mod plethora_cloud;
 mod pocket_tts;
