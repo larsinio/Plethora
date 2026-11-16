@@ -10,6 +10,7 @@
 //!
 //! Commands:
 //!   plethora-headless [--db PATH] mcp                    MCP server on stdio
+//!   plethora-headless [--db PATH] serve [--listen A:P] [--token-file F]   MCP over HTTP
 //!   plethora-headless [--db PATH] status                 library counts as JSON
 //!   plethora-headless [--db PATH] feeds list             subscribed feeds as JSON
 //!   plethora-headless [--db PATH] feeds add URL [--queue] [--interval SECS]
@@ -31,6 +32,8 @@ use crate::database::{Database, Repository};
 const APP_IDENTIFIER: &str = "com.plethora.app";
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const FEED_FETCH_CONCURRENCY: usize = 6;
+/// One above the app's own browser-extension server (8766), so both can run.
+const DEFAULT_LISTEN: &str = "127.0.0.1:8767";
 
 const EXIT_OK: i32 = 0;
 const EXIT_FATAL: i32 = 1;
@@ -41,7 +44,11 @@ const USAGE: &str = "usage: plethora-headless [--db PATH] <command>
 
 commands:
   mcp                                  serve Plethora's tools over MCP on stdio
-  status                               library counts as JSON
+  serve [--listen ADDR:PORT] [--token-file PATH]
+                                       the same tools over MCP HTTP at /mcp (default
+                                       127.0.0.1:8767; any other address needs a token
+                                       of 32+ characters, or PLETHORA_MCP_TOKEN)
+  status                              library counts as JSON
   feeds list                           subscribed feeds as JSON
   feeds add URL [--queue] [--interval SECS]
                                        subscribe; --queue puts new articles in the reading queue
@@ -106,6 +113,13 @@ async fn dispatch(db_override: Option<PathBuf>, command: &[&str]) -> Result<i32>
         ["mcp"] => {
             let repo = open_repository(db_override).await?;
             serve_mcp(Arc::new(repo)).await?;
+            Ok(EXIT_OK)
+        }
+        ["serve", flags @ ..] => {
+            let (listen, token_file) = parse_serve_flags(flags)?;
+            let token = read_token(token_file)?;
+            let repo = open_repository(db_override).await?;
+            serve_http(Arc::new(repo), listen, token).await?;
             Ok(EXIT_OK)
         }
         ["status"] => {
@@ -277,78 +291,200 @@ async fn serve_mcp(repo: Arc<Repository>) -> Result<()> {
         if line.is_empty() {
             continue;
         }
-        let message: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => {
-                write_line(&mut stdout, &rpc_error(Value::Null, -32700, "Parse error")).await?;
-                continue;
-            }
+        let reply = match serde_json::from_str::<Value>(line) {
+            Ok(message) => handle_mcp_message(&registry, message).await,
+            Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
         };
-        // A message with no id is a notification and gets no reply.
-        let Some(id) = message.get("id").cloned() else {
-            continue;
-        };
-        let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-
-        let reply = match method {
-            "initialize" => rpc_result(
-                id,
-                json!({
-                    "protocolVersion": params
-                        .get("protocolVersion")
-                        .and_then(Value::as_str)
-                        .unwrap_or(MCP_PROTOCOL_VERSION),
-                    "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": {
-                        "name": "plethora-headless",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                }),
-            ),
-            "ping" => rpc_result(id, json!({})),
-            "tools/list" => {
-                let tools: Vec<Value> = registry
-                    .get_tools()
-                    .into_iter()
-                    .map(|t| {
-                        json!({
-                            "name": t.name,
-                            "description": t.description,
-                            "inputSchema": t.input_schema,
-                        })
-                    })
-                    .collect();
-                rpc_result(id, json!({ "tools": tools }))
-            }
-            "tools/call" => match params.get("name").and_then(Value::as_str) {
-                None => rpc_error(id, -32602, "tools/call needs a tool name"),
-                Some(name) => {
-                    let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    let result = match registry.execute_tool(name, arguments).await {
-                        Ok(r) => json!({
-                            "content": r
-                                .content
-                                .iter()
-                                .map(|c| json!({ "type": c.r#type, "text": c.text }))
-                                .collect::<Vec<_>>(),
-                            "isError": r.is_error.unwrap_or(false),
-                        }),
-                        // A failed tool is a tool result, not a protocol error,
-                        // so the model sees why and can correct itself.
-                        Err(e) => json!({
-                            "content": [{ "type": "text", "text": e }],
-                            "isError": true,
-                        }),
-                    };
-                    rpc_result(id, result)
-                }
-            },
-            _ => rpc_error(id, -32601, "Method not found"),
-        };
-        write_line(&mut stdout, &reply).await?;
+        if let Some(reply) = reply {
+            write_line(&mut stdout, &reply).await?;
+        }
     }
     Ok(())
+}
+
+/// One JSON-RPC message in, at most one reply out. Shared by stdio and HTTP.
+async fn handle_mcp_message(registry: &crate::mcp::MCPToolRegistry, message: Value) -> Option<Value> {
+    // A message with no id is a notification and gets no reply.
+    let id = message.get("id").cloned()?;
+    let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+
+    let reply = match method {
+        "initialize" => rpc_result(
+            id,
+            json!({
+                "protocolVersion": params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(MCP_PROTOCOL_VERSION),
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": {
+                    "name": "plethora-headless",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            }),
+        ),
+        "ping" => rpc_result(id, json!({})),
+        "tools/list" => {
+            let tools: Vec<Value> = registry
+                .get_tools()
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": t.input_schema,
+                    })
+                })
+                .collect();
+            rpc_result(id, json!({ "tools": tools }))
+        }
+        "tools/call" => match params.get("name").and_then(Value::as_str) {
+            None => rpc_error(id, -32602, "tools/call needs a tool name"),
+            Some(name) => {
+                let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let result = match registry.execute_tool(name, arguments).await {
+                    Ok(r) => json!({
+                        "content": r
+                            .content
+                            .iter()
+                            .map(|c| json!({ "type": c.r#type, "text": c.text }))
+                            .collect::<Vec<_>>(),
+                        "isError": r.is_error.unwrap_or(false),
+                    }),
+                    // A failed tool is a tool result, not a protocol error,
+                    // so the model sees why and can correct itself.
+                    Err(e) => json!({
+                        "content": [{ "type": "text", "text": e }],
+                        "isError": true,
+                    }),
+                };
+                rpc_result(id, result)
+            }
+        },
+        _ => rpc_error(id, -32601, "Method not found"),
+    };
+    Some(reply)
+}
+
+// ---------------------------------------------------------------------------
+// MCP over HTTP
+// ---------------------------------------------------------------------------
+
+struct HttpState {
+    registry: crate::mcp::MCPToolRegistry,
+    token: Option<String>,
+}
+
+/// Serve the same tools over MCP's Streamable HTTP transport at `/mcp`, so a
+/// client on another machine can reach a library that lives on this one.
+///
+/// Replies are plain `application/json` (the transport allows that in place of
+/// an SSE stream), notifications get 202, and there is no server-initiated
+/// stream, so GET is 405. Any non-loopback listen address requires a bearer
+/// token; requests carrying an `Origin` header are refused, because no browser
+/// page has any business here and that is how DNS-rebinding attacks arrive.
+async fn serve_http(repo: Arc<Repository>, listen: std::net::SocketAddr, token: Option<String>) -> Result<()> {
+    use axum::routing::{get, post};
+
+    if token.is_none() && !listen.ip().is_loopback() {
+        bail!("refusing to serve {listen} without a token: pass --token-file or set PLETHORA_MCP_TOKEN");
+    }
+    let state = Arc::new(HttpState { registry: crate::mcp::MCPToolRegistry::new(repo), token });
+    let app = axum::Router::new()
+        .route(
+            "/mcp",
+            post(http_mcp_post).get(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .route("/health", get(|| async { "ok" }))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(8 * 1024 * 1024))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("cannot listen on {listen}"))?;
+    eprintln!("plethora-headless: MCP server ready on http://{listen}/mcp");
+    axum::serve(listener, app).await.context("HTTP server stopped")?;
+    Ok(())
+}
+
+async fn http_mcp_post(
+    axum::extract::State(state): axum::extract::State<Arc<HttpState>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+
+    if headers.contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "browser origins are not served").into_response();
+    }
+    if let Some(expected) = &state.token {
+        let presented = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+            return (StatusCode::UNAUTHORIZED, "missing or wrong bearer token").into_response();
+        }
+    }
+    let message: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, axum::Json(rpc_error(Value::Null, -32700, "Parse error")))
+                .into_response()
+        }
+    };
+    if !message.is_object() {
+        // JSON-RPC batches were removed from MCP in 2025-06-18.
+        return (StatusCode::BAD_REQUEST, axum::Json(rpc_error(Value::Null, -32600, "Invalid request")))
+            .into_response();
+    }
+    match handle_mcp_message(&state.registry, message).await {
+        Some(reply) => axum::Json(reply).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn read_token(token_file: Option<&str>) -> Result<Option<String>> {
+    let token = match token_file {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read token file {path}"))?
+                .trim()
+                .to_string(),
+        ),
+        None => std::env::var("PLETHORA_MCP_TOKEN").ok().map(|t| t.trim().to_string()),
+    };
+    match token.filter(|t| !t.is_empty()) {
+        Some(t) if t.len() < 32 => bail!("the MCP token must be at least 32 characters"),
+        other => Ok(other),
+    }
+}
+
+fn parse_serve_flags<'a>(flags: &[&'a str]) -> Result<(std::net::SocketAddr, Option<&'a str>)> {
+    let mut listen = DEFAULT_LISTEN.to_string();
+    let mut token_file = None;
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        match *flag {
+            "--listen" => listen = iter.next().ok_or_else(|| anyhow!("--listen needs ADDR:PORT"))?.to_string(),
+            "--token-file" => token_file = Some(*iter.next().ok_or_else(|| anyhow!("--token-file needs a path"))?),
+            other => bail!("unknown flag for serve: {other}"),
+        }
+    }
+    let listen = listen
+        .parse()
+        .with_context(|| format!("--listen is not ADDR:PORT: {listen}"))?;
+    Ok((listen, token_file))
 }
 
 fn rpc_result(id: Value, result: Value) -> Value {
@@ -688,6 +824,44 @@ mod tests {
         let (db, rest) = split_db_flag(args).unwrap();
         assert_eq!(db, Some(PathBuf::from("x.db")));
         assert_eq!(rest, ["run", "refresh-feeds"]);
+    }
+
+    #[test]
+    fn token_comparison_needs_equal_bytes_and_length() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn serve_defaults_to_loopback_and_rejects_short_tokens() {
+        let (listen, token_file) = parse_serve_flags(&[]).unwrap();
+        assert!(listen.ip().is_loopback());
+        assert_eq!(token_file, None);
+        let dir = std::env::temp_dir().join(format!("plethora-token-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let short = dir.join("short");
+        std::fs::write(&short, "too-short\n").unwrap();
+        assert!(read_token(short.to_str()).is_err());
+        let long = dir.join("long");
+        std::fs::write(&long, format!("{}\n", "x".repeat(40))).unwrap();
+        assert_eq!(read_token(long.to_str()).unwrap().unwrap().len(), 40);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn notifications_get_no_reply_and_unknown_methods_an_error() {
+        let dir = std::env::temp_dir().join(format!("plethora-headless-{}", uuid::Uuid::new_v4()));
+        let (repo, _) = open_repository_with_path(Some(dir.join("t.db"))).await.unwrap();
+        let registry = crate::mcp::MCPToolRegistry::new(Arc::new(repo));
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        assert!(handle_mcp_message(&registry, note).await.is_none());
+        let bogus = json!({ "jsonrpc": "2.0", "id": 7, "method": "nope" });
+        assert_eq!(handle_mcp_message(&registry, bogus).await.unwrap()["error"]["code"], -32601);
+        let list = json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/list" });
+        let tools = handle_mcp_message(&registry, list).await.unwrap();
+        assert!(tools["result"]["tools"][0]["inputSchema"].is_object());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
