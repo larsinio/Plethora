@@ -181,7 +181,36 @@ jobs:
           RUST_MIN_STACK: "33554432"
           CARGO_BUILD_JOBS: "4"
         run: |
-          cargo test --profile $env:PROFILE --lib headless:: -- --test-threads=1
+          # tauri-build embeds windows/app.manifest (Common Controls v6) in the bins only, and
+          # Windows will not start the lib's test exe without it (0xc0000139,
+          # STATUS_ENTRYPOINT_NOT_FOUND). Build the tests, give the exe that dependency, run it.
+          $lines = cargo test --profile $env:PROFILE --lib --no-run --message-format=json-render-diagnostics
+          if ($LASTEXITCODE -ne 0) { throw "the unit tests did not build" }
+          $exe = $lines | Where-Object { $_.StartsWith('{') } | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            Select-Object -Last 1 -ExpandProperty executable
+          if (-not $exe) { throw "cargo named no test exe" }
+          $manifest = Join-Path $env:RUNNER_TEMP 'unit-tests.manifest'
+          @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+            <dependency>
+              <dependentAssembly>
+                <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
+                  processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+              </dependentAssembly>
+            </dependency>
+          </assembly>
+          '@ | Set-Content -Encoding utf8 $manifest
+          $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\mt.exe" |
+            Sort-Object FullName | Select-Object -Last 1
+          if (-not $mt) { throw "no mt.exe in the Windows SDK" }
+          & $mt.FullName -nologo -manifest $manifest "-outputresource:$exe;#1"
+          if ($LASTEXITCODE -ne 0) { throw "mt.exe could not embed the manifest" }
+          # cargo test puts the target dirs on PATH for the exe's DLLs; do the same.
+          $env:PATH = "$(Split-Path $exe);$(Split-Path (Split-Path $exe));$env:PATH"
+          & $exe headless:: --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "the headless unit tests failed" }
 
       - name: Smoke test against a fresh library
         if: steps.seen.outputs.skip != 'true'
