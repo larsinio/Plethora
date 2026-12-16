@@ -13,10 +13,17 @@
 //!   plethora-headless [--db PATH] serve [--listen A:P] [--token-file F]   MCP over HTTP
 //!   plethora-headless [--db PATH] status                 library counts as JSON
 //!   plethora-headless [--db PATH] feeds list             subscribed feeds as JSON
-//!   plethora-headless [--db PATH] feeds add URL [--queue] [--interval SECS]
+//!   plethora-headless [--db PATH] feeds add URL [--queue] [--interval SECS] [--folder NAME]
+//!   plethora-headless [--db PATH] feeds move FEED --folder NAME
 //!   plethora-headless [--db PATH] run refresh-feeds [--force]
+//!   plethora-headless [--db PATH] taste list | like|dislike KIND VALUE [--feed FEED] | remove ID
+//!   plethora-headless [--db PATH] picks FOLDER [--outlet NAME] [--limit N] [--days N]
+//!   plethora-headless [--db PATH] sent OUTLET ID...
 //!
-//! Exit codes: 0 ok, 1 fatal, 2 usage, 3 partial (some feeds failed).
+//! The funnel commands (folders, taste, picks, sent) live in `funnel.rs`.
+//!
+//! Exit codes: 0 ok, 1 fatal, 2 usage, 3 partial (some feeds failed, or some
+//! ids unknown to `sent`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +35,8 @@ use sqlx::Row;
 
 use crate::database::connection::{resolve_database_path, OpenOutcome};
 use crate::database::{Database, Repository};
+
+mod funnel;
 
 const APP_IDENTIFIER: &str = "com.plethora.app";
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -50,12 +59,24 @@ commands:
                                        of 32+ characters, or PLETHORA_MCP_TOKEN)
   status                              library counts as JSON
   feeds list                           subscribed feeds as JSON
-  feeds add URL [--queue] [--interval SECS]
-                                       subscribe; --queue puts new articles in the reading queue
+  feeds add URL [--queue] [--interval SECS] [--folder NAME]
+                                       subscribe; --queue puts new articles in the reading queue,
+                                       --folder files the feed in that folder (made if new)
+  feeds move FEED --folder NAME        file a feed (its id or url) in a folder
   run refresh-feeds [--force]          fetch feeds that are due (--force: all of them)
+  taste list                           the like/dislike rules, as JSON
+  taste like|dislike KIND VALUE [--feed FEED]
+                                       a rule on author, title, tag or feed; global unless
+                                       --feed names one feed (a feed rule needs --feed)
+  taste remove ID                      drop a rule
+  picks FOLDER [--outlet NAME] [--limit N] [--days N]
+                                       the folder's recent articles ranked by the rules, as JSON;
+                                       disliked ones and duplicate stories left out, and with
+                                       --outlet, anything already sent there (reads only)
+  sent OUTLET ID...                    mark articles sent to an outlet (tag sent:OUTLET)
 
 The database defaults to the desktop app's own (PLETHORA_DB overrides it).
-Exit codes: 0 ok, 1 fatal, 2 usage, 3 some feeds failed.";
+Exit codes: 0 ok, 1 fatal, 2 usage, 3 some feeds failed or some ids unknown.";
 
 /// Entry point for the `plethora-headless` binary. Returns the process exit code.
 pub fn main() -> i32 {
@@ -133,10 +154,47 @@ async fn dispatch(db_override: Option<PathBuf>, command: &[&str]) -> Result<i32>
             Ok(EXIT_OK)
         }
         ["feeds", "add", url, flags @ ..] => {
-            let (queue, interval) = parse_add_flags(flags)?;
+            let (queue, interval, folder) = parse_add_flags(flags)?;
             let repo = open_repository(db_override).await?;
-            print_json(&add_feed(&repo, url, queue, interval).await?);
+            print_json(&add_feed(&repo, url, queue, interval, folder).await?);
             Ok(EXIT_OK)
+        }
+        ["feeds", "move", feed, "--folder", folder] => {
+            let repo = open_repository(db_override).await?;
+            print_json(&funnel::move_feed(&repo, feed, folder).await?);
+            Ok(EXIT_OK)
+        }
+        ["taste", "list"] => {
+            let repo = open_repository(db_override).await?;
+            print_json(&funnel::list_rules(&repo).await?);
+            Ok(EXIT_OK)
+        }
+        ["taste", sentiment @ ("like" | "dislike"), kind, value, flags @ ..] => {
+            let feed = match flags {
+                [] => None,
+                ["--feed", feed] => Some(*feed),
+                _ => bail!("unknown flags for taste: {}", flags.join(" ")),
+            };
+            let repo = open_repository(db_override).await?;
+            print_json(&funnel::add_rule(&repo, sentiment, kind, value, feed).await?);
+            Ok(EXIT_OK)
+        }
+        ["taste", "remove", id] => {
+            let repo = open_repository(db_override).await?;
+            print_json(&funnel::remove_rule(&repo, id).await?);
+            Ok(EXIT_OK)
+        }
+        ["picks", folder, flags @ ..] => {
+            let opts = funnel::parse_pick_flags(folder, flags)?;
+            let repo = open_repository(db_override).await?;
+            print_json(&funnel::picks(&repo, &opts).await?);
+            Ok(EXIT_OK)
+        }
+        ["sent", outlet, ids @ ..] => {
+            let repo = open_repository(db_override).await?;
+            let (report, all_known) = funnel::mark_sent(&repo, outlet, ids).await?;
+            print_json(&report);
+            Ok(if all_known { EXIT_OK } else { EXIT_PARTIAL })
         }
         ["run", "refresh-feeds", flags @ ..] => {
             let force = match flags {
@@ -178,13 +236,21 @@ fn split_db_flag(args: Vec<String>) -> Result<(Option<PathBuf>, Vec<String>)> {
     Ok((db, rest))
 }
 
-fn parse_add_flags(flags: &[&str]) -> Result<(bool, i32)> {
+fn parse_add_flags(flags: &[&str]) -> Result<(bool, i32, Option<String>)> {
     let mut queue = false;
     let mut interval = 3600;
+    let mut folder = None;
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {
         match *flag {
             "--queue" => queue = true,
+            "--folder" => {
+                let name = iter.next().ok_or_else(|| anyhow!("--folder needs a name"))?;
+                folder = Some(name.trim().to_string()).filter(|n| !n.is_empty());
+                if folder.is_none() {
+                    bail!("--folder needs a name");
+                }
+            }
             "--interval" => {
                 let value = iter.next().ok_or_else(|| anyhow!("--interval needs seconds"))?;
                 interval = value
@@ -197,7 +263,7 @@ fn parse_add_flags(flags: &[&str]) -> Result<(bool, i32)> {
             other => bail!("unknown flag for feeds add: {other}"),
         }
     }
-    Ok((queue, interval))
+    Ok((queue, interval, folder))
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +660,14 @@ async fn active_feeds(repo: &Repository) -> Result<Vec<FeedRow>> {
 
 async fn list_feeds(repo: &Repository) -> Result<Value> {
     let feeds = active_feeds(repo).await?;
+    let folders: std::collections::HashMap<String, String> = sqlx::query(
+        "SELECT ff.feed_id, f.name FROM rss_feed_folders ff JOIN rss_folders f ON f.id = ff.folder_id",
+    )
+    .fetch_all(repo.pool())
+    .await?
+    .into_iter()
+    .filter_map(|row| Some((row.try_get("feed_id").ok()?, row.try_get("name").ok()?)))
+    .collect();
     Ok(Value::Array(
         feeds
             .into_iter()
@@ -605,6 +679,7 @@ async fn list_feeds(repo: &Repository) -> Result<Value> {
                     "update_interval": f.update_interval,
                     "last_fetched": f.last_fetched,
                     "auto_queue": f.auto_queue,
+                    "folder": folders.get(&f.id),
                 })
             })
             .collect(),
@@ -613,7 +688,13 @@ async fn list_feeds(repo: &Repository) -> Result<Value> {
 
 /// Subscribe to a feed. Mirrors the INSERT in `commands::rss::create_rss_feed`,
 /// which cannot be called without a Tauri `State`.
-async fn add_feed(repo: &Repository, url: &str, auto_queue: bool, interval: i32) -> Result<Value> {
+async fn add_feed(
+    repo: &Repository,
+    url: &str,
+    auto_queue: bool,
+    interval: i32,
+    folder: Option<String>,
+) -> Result<Value> {
     let existing: Option<String> = sqlx::query_scalar("SELECT id FROM rss_feeds WHERE url = ?")
         .bind(url)
         .fetch_optional(repo.pool())
@@ -655,8 +736,20 @@ async fn add_feed(repo: &Repository, url: &str, auto_queue: bool, interval: i32)
         last_fetched: None,
         auto_queue,
     };
+    // The folder before the articles, so a feed is never seen outside it.
+    if let Some(name) = &folder {
+        let folder_id = funnel::ensure_folder(repo, name).await?;
+        funnel::put_feed_in_folder(repo, &id, &folder_id).await?;
+    }
     let added = store_new_articles(repo, &feed, parsed.items).await?;
-    Ok(json!({ "id": id, "title": title, "url": url, "auto_queue": auto_queue, "articles_added": added }))
+    Ok(json!({
+        "id": id,
+        "title": title,
+        "url": url,
+        "auto_queue": auto_queue,
+        "folder": folder,
+        "articles_added": added,
+    }))
 }
 
 fn is_due(feed: &FeedRow, now: DateTime<Utc>) -> bool {
@@ -824,6 +917,16 @@ mod tests {
         let (db, rest) = split_db_flag(args).unwrap();
         assert_eq!(db, Some(PathBuf::from("x.db")));
         assert_eq!(rest, ["run", "refresh-feeds"]);
+    }
+
+    #[test]
+    fn feeds_add_takes_a_folder() {
+        assert_eq!(parse_add_flags(&[]).unwrap(), (false, 3600, None));
+        let (queue, interval, folder) =
+            parse_add_flags(&["--folder", "music-drumandbass", "--queue", "--interval", "900"]).unwrap();
+        assert_eq!((queue, interval, folder.as_deref()), (true, 900, Some("music-drumandbass")));
+        assert!(parse_add_flags(&["--folder"]).is_err());
+        assert!(parse_add_flags(&["--folder", "  "]).is_err());
     }
 
     #[test]
