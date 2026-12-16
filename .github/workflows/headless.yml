@@ -11,6 +11,12 @@ name: Headless build
 #
 #   gh workflow run headless.yml --repo larsinio/Plethora
 #   gh workflow run headless.yml --repo larsinio/Plethora -f upstream_ref=v3.9.0
+#
+# A trial build of a branch of the headless code, with its unit tests and no
+# release (the exe is kept as a workflow artifact for a week instead):
+#
+#   gh workflow run headless.yml --repo larsinio/Plethora \
+#     -f headless_ref=funnel/picks -f publish=false -f unit_tests=true
 
 on:
   schedule:
@@ -25,6 +31,18 @@ on:
         description: "Publish even if nothing changed since the last release"
         type: boolean
         default: false
+      headless_ref:
+        description: "Branch of the headless code to build"
+        required: false
+        default: headless
+      publish:
+        description: "Publish a release (off: keep the exe as an artifact)"
+        type: boolean
+        default: true
+      unit_tests:
+        description: "Also run the headless unit tests"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -35,7 +53,9 @@ concurrency:
 
 env:
   UPSTREAM_URL: https://github.com/melpomenex/Plethora.git
-  HEADLESS_BRANCH: headless
+  HEADLESS_BRANCH: ${{ inputs.headless_ref || 'headless' }}
+  # A schedule has no inputs: it always publishes.
+  PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
   PROFILE: package-fast
 
 jobs:
@@ -93,7 +113,7 @@ jobs:
             Where-Object { $_ -like 'headless-*' } |
             ForEach-Object { gh release view $_ --repo $env:GITHUB_REPOSITORY --json body --jq .body }
           $already = [bool]($bodies | Select-String -SimpleMatch $key)
-          if ($already -and '${{ inputs.force_release }}' -ne 'true') {
+          if ($already -and '${{ inputs.force_release }}' -ne 'true' -and $env:PUBLISH -eq 'true') {
             "skip=true" >> $env:GITHUB_OUTPUT
             "Nothing changed since the last release ($key). No build." | Out-File $env:GITHUB_STEP_SUMMARY -Append
           } else {
@@ -153,6 +173,15 @@ jobs:
           RUST_MIN_STACK: "33554432"
           CARGO_BUILD_JOBS: "4"
         run: cargo build --profile $env:PROFILE --bin plethora-headless
+
+      - name: Headless unit tests
+        if: steps.seen.outputs.skip != 'true' && inputs.unit_tests
+        working-directory: src-tauri
+        env:
+          RUST_MIN_STACK: "33554432"
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          cargo test --profile $env:PROFILE --lib headless:: -- --test-threads=1
 
       - name: Smoke test against a fresh library
         if: steps.seen.outputs.skip != 'true'
@@ -240,15 +269,49 @@ jobs:
             $httpNote = ' (this build has no serve command)'
           }
 
-          "Smoke test passed: $($tools.Count) MCP tools, $($added.articles_added) articles from the test feed$httpNote." |
+          # The funnel: a folder, a rule, picks, and a sent-mark that sticks.
+          if ($help -match '\bpicks\b') {
+            $moved = Invoke-Headless @('feeds', 'move', $added.id, '--folder', 'smoke') | ConvertFrom-Json
+            if ($moved.folder -ne 'smoke') { throw "feeds move did not file the feed: $($moved | ConvertTo-Json -Compress)" }
+            $feedsNow = Invoke-Headless @('feeds', 'list') | ConvertFrom-Json
+            if (@($feedsNow | Where-Object { $_.folder -eq 'smoke' }).Count -ne 1) { throw "feeds list does not show the folder" }
+            $rule = Invoke-Headless @('taste', 'like', 'title', 'ci') | ConvertFrom-Json
+            if ($rule.outcome -ne 'added' -or $rule.scope -ne 'global') { throw "taste like failed: $($rule | ConvertTo-Json -Compress)" }
+            if (@(Invoke-Headless @('taste', 'list') | ConvertFrom-Json).Count -ne 1) { throw "taste list does not show the rule" }
+            $first = Invoke-Headless @('picks', 'smoke', '--outlet', 'smoke:ci', '--days', '60') | ConvertFrom-Json
+            if ($first.considered -lt 1) { throw "picks considered nothing: $($first | ConvertTo-Json -Compress)" }
+            Invoke-Headless @('picks', 'nowhere') 1 | Out-Null
+            if ($first.picks.Count) {
+              $id = $first.picks[0].id
+              $sent = Invoke-Headless @('sent', 'smoke:ci', $id, 'no-such-article') 3 | ConvertFrom-Json
+              if ($sent.marked -ne 1 -or $sent.unknown.Count -ne 1) { throw "sent miscounted: $($sent | ConvertTo-Json -Compress)" }
+              $again = Invoke-Headless @('picks', 'smoke', '--outlet', 'smoke:ci', '--days', '60') | ConvertFrom-Json
+              if (@($again.picks | Where-Object { $_.id -eq $id }).Count) { throw "a sent article was offered again" }
+              $funnelNote = ", funnel: $($first.picks.Count) picks of $($first.considered), a sent one not offered again"
+            } else {
+              $funnelNote = ", funnel: $($first.considered) considered, all older than 60 days"
+            }
+          } else {
+            $funnelNote = ' (this build has no funnel commands)'
+          }
+
+          "Smoke test passed: $($tools.Count) MCP tools, $($added.articles_added) articles from the test feed$httpNote$funnelNote." |
             Out-File $env:GITHUB_STEP_SUMMARY -Append
           # The runner ends a pwsh step with the last native exit code, and the
           # last check above deliberately makes the exe exit 1. Every failure
           # path threw already, so reaching here is a pass.
           exit 0
 
+      - name: Keep the exe (no release)
+        if: steps.seen.outputs.skip != 'true' && env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plethora-headless-${{ github.run_id }}
+          path: src-tauri/target/${{ env.PROFILE }}/plethora-headless.exe
+          retention-days: 7
+
       - name: Publish release
-        if: steps.seen.outputs.skip != 'true'
+        if: steps.seen.outputs.skip != 'true' && env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
