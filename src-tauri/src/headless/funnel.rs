@@ -1,9 +1,20 @@
-//! The funnel: folders, taste rules, picks, and what an outlet was sent.
+//! The funnel: folders, taste rules, seeds, picks, and what an outlet was sent.
 //!
-//! Everything here reads and writes the app's own tables (`rss_folders`,
+//! Folders, rules, thumbs and sent-marks are the app's own tables (`rss_folders`,
 //! `rss_feed_folders`, `rss_classifiers`, `rss_article_feedback`, `rss_tags`),
 //! so the desktop app shows and edits the same folders, rules and sent-marks.
-//! Nothing is kept beside the library.
+//!
+//! Seeds are the one exception: weighted likes imported from collections kept
+//! elsewhere (a listening history, a film shelf, a game library), in a table
+//! this binary owns (`headless_taste_seeds`) in the same database file. They
+//! are kept apart from the rules on purpose: an import is hundreds of names,
+//! the next import of a source replaces that source's seeds whole, and none of
+//! it shows up among the rules someone set by hand. Seeds lift but never
+//! decide: a seed matches whole words of a title (its full weight) or of the
+//! summary (half of it), an article's seeds together count for less than one
+//! hand-made like, and they never bring back an article a rule or a thumb left
+//! out. A seed applies to one folder, to every folder starting with a prefix
+//! (`music-*`), or to all of them (`*`).
 //!
 //! A pick is an article from a folder's feeds, recent, not yet sent to the
 //! asking outlet, ranked by the library's like/dislike rules. Two departures
@@ -20,7 +31,7 @@
 //! of titles. The app's `compute_story_clusters` slices titles by byte, which
 //! panics on the first title with an accent or a dash outside ASCII.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -302,6 +313,363 @@ pub(super) async fn remove_rule(repo: &Repository, id: &str) -> Result<Value> {
 }
 
 // ---------------------------------------------------------------------------
+// Seeds (weighted likes imported from collections kept elsewhere)
+// ---------------------------------------------------------------------------
+
+const MAX_SEED_WORDS: usize = 8;
+const MAX_SEEDS: usize = 20_000;
+/// A seed found only in an article's summary counts this share of its weight.
+const SUMMARY_SHARE: f64 = 0.5;
+/// An article's seeds together count for less than one hand-made like.
+pub(super) const SEED_CAP: f64 = 0.9;
+/// How much of a summary the seeds read.
+const SUMMARY_CHARS: usize = 4000;
+/// The seeds listed per pick.
+const SHOWN_SEEDS: usize = 5;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Seed {
+    pub source: String,
+    pub value: String,
+    /// `*` for every folder, `name-*` for every folder starting `name-`, or one folder's name.
+    pub folder: String,
+    pub weight: f64,
+}
+
+/// Lowercased words: runs of letters and digits, anything else a break.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// Whether a seed's folder pattern covers a folder, case ignored.
+pub(super) fn folder_matches(pattern: &str, folder: &str) -> bool {
+    let pattern = pattern.to_lowercase();
+    let folder = folder.to_lowercase();
+    match pattern.strip_suffix('*') {
+        Some(prefix) => folder.starts_with(prefix),
+        None => pattern == folder,
+    }
+}
+
+pub(super) fn check_source(source: &str) -> Result<String> {
+    let source = source.trim();
+    if source.is_empty()
+        || source.chars().count() > 40
+        || !source.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        bail!("a seed source is 1 to 40 letters, digits and _ . - (e.g. listening)");
+    }
+    Ok(source.to_string())
+}
+
+fn check_folder_pattern(pattern: &str) -> Result<String> {
+    let pattern = pattern.trim();
+    if pattern == "*" {
+        return Ok(pattern.to_string());
+    }
+    check_name("folder", pattern.strip_suffix('*').unwrap_or(pattern))?;
+    Ok(pattern.to_string())
+}
+
+pub(super) fn parse_import_flags(flags: &[&str]) -> Result<(String, Option<String>)> {
+    let mut source = None;
+    let mut folder = None;
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        let mut value = || iter.next().copied().ok_or_else(|| anyhow!("{flag} needs a value"));
+        match *flag {
+            "--source" => source = Some(check_source(value()?)?),
+            "--folder" => folder = Some(check_folder_pattern(value()?)?),
+            other => bail!("unknown flag for taste import: {other}"),
+        }
+    }
+    let source = source.ok_or_else(|| anyhow!("taste import needs --source NAME"))?;
+    Ok((source, folder))
+}
+
+/// A seed file's text: a path, or `-` for stdin. Must be UTF-8.
+pub(super) fn read_seed_file(path: &str) -> Result<String> {
+    let bytes = if path == "-" {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)?;
+        buf
+    } else {
+        std::fs::read(path).map_err(|e| anyhow!("cannot read {path}: {e}"))?
+    };
+    String::from_utf8(bytes).map_err(|_| anyhow!("{path} is not UTF-8"))
+}
+
+/// Seeds from JSON Lines, one `{"value": .., "weight": .., "folder": ..}` a
+/// line: `weight` above 0 and at most 1 (default 1), `folder` a pattern
+/// (default `default_folder`, else every folder). The same words in the same
+/// folder twice keep the higher weight. Any bad line fails the whole file, and
+/// a file with no seeds is refused, so a broken export never empties a source.
+pub(super) fn parse_seeds(source: &str, text: &str, default_folder: Option<&str>) -> Result<Vec<Seed>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut seeds: Vec<Seed> = Vec::new();
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let at = n + 1;
+        let v: Value = serde_json::from_str(line).map_err(|e| anyhow!("line {at}: not JSON: {e}"))?;
+        let value = v.get("value").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+        if value.is_empty() {
+            bail!("line {at}: no \"value\"");
+        }
+        if value.chars().count() > MAX_RULE_CHARS {
+            bail!("line {at}: the value is over {MAX_RULE_CHARS} characters");
+        }
+        let key = words(value);
+        if key.is_empty() {
+            bail!("line {at}: \"{value}\" has no letters or digits to match");
+        }
+        if key.len() > MAX_SEED_WORDS {
+            bail!("line {at}: \"{value}\" is over {MAX_SEED_WORDS} words");
+        }
+        let weight = match v.get("weight") {
+            None | Some(Value::Null) => 1.0,
+            Some(w) => w
+                .as_f64()
+                .filter(|w| w.is_finite() && *w > 0.0 && *w <= 1.0)
+                .ok_or_else(|| anyhow!("line {at}: weight is a number above 0 and at most 1"))?,
+        };
+        let folder = match v.get("folder") {
+            None | Some(Value::Null) => default_folder.unwrap_or("*").to_string(),
+            Some(Value::String(f)) => check_folder_pattern(f).map_err(|e| anyhow!("line {at}: {e}"))?,
+            Some(_) => bail!("line {at}: folder is a string"),
+        };
+        match index.entry((key.join(" "), folder.to_lowercase())) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let kept = &mut seeds[*e.get()];
+                kept.weight = kept.weight.max(weight);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(seeds.len());
+                seeds.push(Seed { source: source.to_string(), value: value.to_string(), folder, weight });
+            }
+        }
+        if seeds.len() > MAX_SEEDS {
+            bail!("over {MAX_SEEDS} seeds in one source");
+        }
+    }
+    if seeds.is_empty() {
+        bail!("no seeds in the file");
+    }
+    Ok(seeds)
+}
+
+async fn has_seeds_table(repo: &Repository) -> Result<bool> {
+    let found: Option<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'headless_taste_seeds'")
+            .fetch_optional(repo.pool())
+            .await?;
+    Ok(found.is_some())
+}
+
+/// Replace one source's seeds, in one transaction.
+pub(super) async fn import_seeds(repo: &Repository, source: &str, seeds: &[Seed]) -> Result<Value> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS headless_taste_seeds (\
+         source TEXT NOT NULL, value TEXT NOT NULL, folder TEXT NOT NULL, \
+         weight REAL NOT NULL, imported_at TEXT NOT NULL, \
+         PRIMARY KEY (source, value, folder))",
+    )
+    .execute(repo.pool())
+    .await?;
+    let now = Utc::now().to_rfc3339();
+    let mut tx = repo.pool().begin().await?;
+    let replaced = sqlx::query("DELETE FROM headless_taste_seeds WHERE source = ?")
+        .bind(source)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    for seed in seeds {
+        sqlx::query(
+            "INSERT INTO headless_taste_seeds (source, value, folder, weight, imported_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(source)
+        .bind(&seed.value)
+        .bind(&seed.folder)
+        .bind(seed.weight)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    let mut folders: BTreeMap<&str, usize> = BTreeMap::new();
+    for seed in seeds {
+        *folders.entry(seed.folder.as_str()).or_default() += 1;
+    }
+    Ok(json!({ "source": source, "imported": seeds.len(), "replaced": replaced, "folders": folders }))
+}
+
+/// Every source with its seed count per folder pattern, or one source's seeds.
+pub(super) async fn list_seeds(repo: &Repository, source: Option<&str>) -> Result<Value> {
+    let has_table = has_seeds_table(repo).await?;
+    let Some(source) = source else {
+        if !has_table {
+            return Ok(json!([]));
+        }
+        let rows = sqlx::query(
+            "SELECT source, folder, count(*) AS n, max(imported_at) AS at FROM headless_taste_seeds \
+             GROUP BY source, folder ORDER BY source, folder",
+        )
+        .fetch_all(repo.pool())
+        .await?;
+        let mut out: BTreeMap<String, (i64, String, BTreeMap<String, i64>)> = BTreeMap::new();
+        for row in rows {
+            let entry = out.entry(row.try_get("source")?).or_default();
+            let n: i64 = row.try_get("n")?;
+            let at: String = row.try_get("at")?;
+            entry.0 += n;
+            entry.1 = entry.1.clone().max(at);
+            entry.2.insert(row.try_get("folder")?, n);
+        }
+        return Ok(Value::Array(
+            out.into_iter()
+                .map(|(source, (n, at, folders))| {
+                    json!({ "source": source, "seeds": n, "imported_at": at, "folders": folders })
+                })
+                .collect(),
+        ));
+    };
+    let rows = if has_table {
+        sqlx::query(
+            "SELECT value, folder, weight FROM headless_taste_seeds WHERE source = ? ORDER BY weight DESC, value",
+        )
+        .bind(source)
+        .fetch_all(repo.pool())
+        .await?
+    } else {
+        Vec::new()
+    };
+    if rows.is_empty() {
+        bail!("no seeds from {source} (see `taste seeds`)");
+    }
+    let mut seeds = Vec::with_capacity(rows.len());
+    for row in rows {
+        seeds.push(json!({
+            "value": row.try_get::<String, _>("value")?,
+            "folder": row.try_get::<String, _>("folder")?,
+            "weight": row.try_get::<f64, _>("weight")?,
+        }));
+    }
+    Ok(json!({ "source": source, "seeds": seeds }))
+}
+
+pub(super) async fn drop_seeds(repo: &Repository, source: &str) -> Result<Value> {
+    let source = check_source(source)?;
+    let dropped = if has_seeds_table(repo).await? {
+        sqlx::query("DELETE FROM headless_taste_seeds WHERE source = ?")
+            .bind(&source)
+            .execute(repo.pool())
+            .await?
+            .rows_affected()
+    } else {
+        0
+    };
+    if dropped == 0 {
+        bail!("no seeds from {source} (see `taste seeds`)");
+    }
+    Ok(json!({ "source": source, "dropped": dropped }))
+}
+
+async fn load_seeds(repo: &Repository) -> Result<Vec<Seed>> {
+    if !has_seeds_table(repo).await? {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query("SELECT source, value, folder, weight FROM headless_taste_seeds")
+        .fetch_all(repo.pool())
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(Seed {
+                source: row.try_get("source")?,
+                value: row.try_get("value")?,
+                folder: row.try_get("folder")?,
+                weight: row.try_get("weight")?,
+            })
+        })
+        .collect()
+}
+
+/// One folder's seeds, indexed by first word so an article is read once.
+pub(super) struct SeedMatcher {
+    seeds: Vec<(Seed, Vec<String>)>,
+    by_first: HashMap<String, Vec<usize>>,
+}
+
+impl SeedMatcher {
+    pub fn new(seeds: &[Seed], folder: &str) -> Self {
+        let mut matcher = SeedMatcher { seeds: Vec::new(), by_first: HashMap::new() };
+        for seed in seeds.iter().filter(|s| folder_matches(&s.folder, folder)) {
+            let key = words(&seed.value);
+            let Some(first) = key.first().cloned() else { continue };
+            matcher.by_first.entry(first).or_default().push(matcher.seeds.len());
+            matcher.seeds.push((seed.clone(), key));
+        }
+        matcher
+    }
+
+    pub fn len(&self) -> usize {
+        self.seeds.len()
+    }
+
+    fn found_in(&self, text: &[String]) -> HashSet<usize> {
+        let mut hits = HashSet::new();
+        for (i, word) in text.iter().enumerate() {
+            for &id in self.by_first.get(word).into_iter().flatten() {
+                let key = &self.seeds[id].1;
+                if text.len() - i >= key.len() && text[i..i + key.len()] == key[..] {
+                    hits.insert(id);
+                }
+            }
+        }
+        hits
+    }
+
+    /// The article's seed score (at most `SEED_CAP`) and the seeds behind it.
+    pub fn score(&self, c: &Candidate) -> (f64, Vec<Value>) {
+        if self.seeds.is_empty() {
+            return (0.0, Vec::new());
+        }
+        let in_title = self.found_in(&words(&c.title));
+        let summary = c.summary.as_deref().filter(|t| !t.trim().is_empty()).or(c.content.as_deref());
+        let in_summary = summary.map(|t| self.found_in(&words(&snippet(t, SUMMARY_CHARS)))).unwrap_or_default();
+        let mut hits: Vec<(f64, &Seed, &str)> = in_title
+            .iter()
+            .map(|&id| (self.seeds[id].0.weight, &self.seeds[id].0, "title"))
+            .chain(
+                in_summary
+                    .difference(&in_title)
+                    .map(|&id| (self.seeds[id].0.weight * SUMMARY_SHARE, &self.seeds[id].0, "summary")),
+            )
+            .collect();
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.value.cmp(&b.1.value)));
+        // Folded from 0.0: an empty f64 sum is -0.0, which reaches the JSON as "-0.0".
+        let total = hits.iter().fold(0.0, |t, h| t + h.0).min(SEED_CAP);
+        let shown = hits
+            .iter()
+            .take(SHOWN_SEEDS)
+            .map(|(counted, seed, place)| {
+                json!({ "value": seed.value, "source": seed.source, "counted": round2(*counted), "in": place })
+            })
+            .collect();
+        (total, shown)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Scoring
 // ---------------------------------------------------------------------------
 
@@ -562,22 +930,25 @@ pub(super) async fn picks(repo: &Repository, opts: &PickOptions) -> Result<Value
     let sent = opts.outlet.as_deref().map(sent_tag).unwrap_or_default();
     let found = candidates(repo, &folder_id, &since.to_rfc3339(), &sent).await?;
     let rules = load_rules(repo).await?;
-    Ok(rank(found, &rules, opts, &folder_name, since))
+    let seeds = load_seeds(repo).await?;
+    Ok(rank(found, &rules, &seeds, opts, &folder_name, since))
 }
 
-/// The pure half of `picks`: drop old and disliked articles, rank, collapse
-/// duplicate stories, cut to the limit.
+/// The pure half of `picks`: drop old and disliked articles, rank by the rules
+/// plus the folder's seeds, collapse duplicate stories, cut to the limit.
 pub(super) fn rank(
     found: Vec<Candidate>,
     rules: &[Rule],
+    seeds: &[Seed],
     opts: &PickOptions,
     folder_name: &str,
     since: DateTime<Utc>,
 ) -> Value {
+    let matcher = SeedMatcher::new(seeds, folder_name);
     let considered = found.len();
     let mut too_old = 0;
     let mut left_out = 0;
-    let mut scored: Vec<(Candidate, Scored)> = Vec::new();
+    let mut scored: Vec<(Candidate, Scored, f64, Vec<Value>)> = Vec::new();
     for c in found {
         if c.published.as_deref().and_then(parse_date).is_some_and(|p| p < since) {
             too_old += 1;
@@ -588,29 +959,30 @@ pub(super) fn rank(
             left_out += 1;
             continue;
         }
-        scored.push((c, s));
+        let (seed, seeded_by) = matcher.score(&c);
+        scored.push((c, s, seed, seeded_by));
     }
     // Stable: equal scores keep the newest-added-first order of the query.
-    scored.sort_by(|a, b| b.1.score.cmp(&a.1.score));
+    scored.sort_by(|a, b| (f64::from(b.1.score) + b.2).total_cmp(&(f64::from(a.1.score) + a.2)));
 
-    let mut kept: Vec<(Candidate, Scored, HashSet<[char; 3]>, Vec<String>)> = Vec::new();
+    let mut kept: Vec<(Candidate, Scored, f64, Vec<Value>, HashSet<[char; 3]>, Vec<String>)> = Vec::new();
     let mut duplicates = 0;
-    for (c, s) in scored {
+    for (c, s, seed, seeded_by) in scored {
         let grams = trigrams(&c.title);
-        if let Some(story) = kept.iter_mut().find(|k| dice(&k.2, &grams) >= DUPLICATE_SIMILARITY) {
+        if let Some(story) = kept.iter_mut().find(|k| dice(&k.4, &grams) >= DUPLICATE_SIMILARITY) {
             duplicates += 1;
-            if story.0.feed_title != c.feed_title && !story.3.contains(&c.feed_title) {
-                story.3.push(c.feed_title);
+            if story.0.feed_title != c.feed_title && !story.5.contains(&c.feed_title) {
+                story.5.push(c.feed_title);
             }
             continue;
         }
-        kept.push((c, s, grams, Vec::new()));
+        kept.push((c, s, seed, seeded_by, grams, Vec::new()));
     }
 
     let picks: Vec<Value> = kept
         .into_iter()
         .take(opts.limit)
-        .map(|(c, s, _, also_from)| {
+        .map(|(c, s, seed, seeded_by, _, also_from)| {
             let text = c.summary.as_deref().filter(|t| !t.trim().is_empty()).or(c.content.as_deref());
             json!({
                 "id": c.id,
@@ -622,6 +994,8 @@ pub(super) fn rank(
                 "added": c.added,
                 "score": s.score,
                 "why": s.why,
+                "seed": round2(seed),
+                "seeds": seeded_by,
                 "snippet": text.map(|t| snippet(t, SNIPPET_CHARS)).unwrap_or_default(),
                 "also_from": also_from,
             })
@@ -636,6 +1010,7 @@ pub(super) fn rank(
         "too_old": too_old,
         "left_out": left_out,
         "duplicates": duplicates,
+        "seeds_applied": matcher.len(),
         "picks": picks,
     })
 }
@@ -790,7 +1165,7 @@ mod tests {
         ];
         let rules = [rule("like", "title", "jungle", "global", "")];
         let opts = parse_pick_flags("music", &[]).unwrap();
-        let out = rank(found, &rules, &opts, "music", now - Duration::days(3));
+        let out = rank(found, &rules, &[], &opts, "music", now - Duration::days(3));
         assert_eq!(out["considered"], 4);
         assert_eq!(out["too_old"], 1);
         assert_eq!(out["duplicates"], 1);
@@ -799,6 +1174,123 @@ mod tests {
         assert_eq!(picks[0]["title"], "Jungle record of the week");
         assert_eq!(picks[0]["also_from"], json!(["Feed Two"]));
         assert_eq!(picks[1]["title"], "Plain item");
+    }
+
+    fn seed(value: &str, folder: &str, weight: f64) -> Seed {
+        Seed { source: "shelf".into(), value: value.into(), folder: folder.into(), weight }
+    }
+
+    #[test]
+    fn seeds_parse_from_json_lines() {
+        let text = "\u{feff}{\"value\":\"The Velvet Static\",\"weight\":0.8}\n\n\
+                    {\"value\":\"the velvet  static\",\"weight\":0.9}\n\
+                    {\"value\":\"Glass Harbour\",\"folder\":\"video-*\"}\n";
+        let seeds = parse_seeds("shelf", text, Some("music-*")).unwrap();
+        assert_eq!(seeds.len(), 2, "the same words in the same folder are one seed");
+        assert_eq!((seeds[0].value.as_str(), seeds[0].folder.as_str(), seeds[0].weight), ("The Velvet Static", "music-*", 0.9));
+        assert_eq!((seeds[1].folder.as_str(), seeds[1].weight), ("video-*", 1.0));
+        assert_eq!(parse_seeds("shelf", "{\"value\":\"x\"}", None).unwrap()[0].folder, "*");
+        for (bad, says) in [
+            ("not json", "line 1: not JSON"),
+            ("{\"weight\":0.5}", "no \"value\""),
+            ("{\"value\":\"x\",\"weight\":1.5}", "weight"),
+            ("{\"value\":\"x\",\"weight\":0}", "weight"),
+            ("{\"value\":\"x\",\"folder\":7}", "folder is a string"),
+            ("{\"value\":\"!!!\"}", "no letters"),
+            ("{\"value\":\"a b c d e f g h i\"}", "over 8 words"),
+            ("{\"value\":\"ok\"}\n{\"value\":\"\"}", "line 2"),
+            ("\n \n", "no seeds"),
+        ] {
+            let err = parse_seeds("shelf", bad, None).unwrap_err().to_string();
+            assert!(err.contains(says), "{bad:?}: {err}");
+        }
+        assert_eq!(
+            parse_import_flags(&["--source", "shelf", "--folder", "music-*"]).unwrap(),
+            ("shelf".to_string(), Some("music-*".to_string()))
+        );
+        assert!(parse_import_flags(&["--folder", "music-*"]).is_err(), "--source is required");
+        assert!(parse_import_flags(&["--source", "has space"]).is_err());
+        assert!(parse_import_flags(&["--source", "shelf", "--folder"]).is_err());
+    }
+
+    #[test]
+    fn seed_folders_are_a_name_a_prefix_or_every_folder() {
+        assert!(folder_matches("*", "anything"));
+        assert!(folder_matches("music-*", "Music-Ambient"));
+        assert!(!folder_matches("music-*", "video-movies"));
+        assert!(folder_matches("video-movies", "Video-Movies"));
+        assert!(!folder_matches("video-movies", "video-movies-old"));
+    }
+
+    #[test]
+    fn seeds_match_whole_words_and_count_less_than_a_like() {
+        let seeds = [seed("The Velvet Static", "music-*", 0.8), seed("Orbit", "music-*", 0.6), seed("Glass Harbour", "video-*", 1.0)];
+        let m = SeedMatcher::new(&seeds, "music-ambient");
+        assert_eq!(m.len(), 2, "only the folder's seeds");
+        let (s, hits) = m.score(&cand("The Velvet Static announce a tour"));
+        assert!((s - 0.8).abs() < 1e-9);
+        assert_eq!((hits[0]["value"].as_str(), hits[0]["in"].as_str()), (Some("The Velvet Static"), Some("title")));
+        assert_eq!(m.score(&cand("Orbital share a new single")).0, 0.0, "whole words only");
+        assert_eq!(m.score(&cand("Glass Harbour returns")).0, 0.0, "another folder's seed");
+        let mut c = cand("A new record");
+        c.summary = Some("<p>Fans of <b>the velvet static</b> will like it</p>".into());
+        assert!((m.score(&c).0 - 0.4).abs() < 1e-9, "summary only: half");
+        let (s, hits) = m.score(&cand("The Velvet Static and Orbit split a single"));
+        assert_eq!((s, hits.len()), (SEED_CAP, 2), "together, less than one like");
+    }
+
+    #[test]
+    fn seeds_lift_but_never_outrank_a_like_or_bring_back_a_dislike() {
+        let now = Utc::now();
+        let rules = [rule("like", "title", "jungle", "global", ""), rule("dislike", "title", "rumour", "global", "")];
+        let seeds = [seed("Glass Harbour", "*", 1.0)];
+        let found = vec![cand("Plain item"), cand("Glass Harbour returns"), cand("Jungle night"), cand("Glass Harbour rumour mill")];
+        let opts = parse_pick_flags("music", &[]).unwrap();
+        let out = rank(found, &rules, &seeds, &opts, "music", now - Duration::days(3));
+        let titles: Vec<&str> = out["picks"].as_array().unwrap().iter().map(|p| p["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["Jungle night", "Glass Harbour returns", "Plain item"]);
+        assert_eq!(out["left_out"], 1);
+        assert_eq!(out["seeds_applied"], 1);
+        assert_eq!(out["picks"][1]["seed"], SEED_CAP);
+        assert_eq!(out["picks"][1]["seeds"][0]["source"], "shelf");
+        assert_eq!(out["picks"][2]["seeds"], json!([]));
+        assert!(out["picks"][2]["seed"].as_f64().unwrap().is_sign_positive(), "no seed is 0, not -0");
+    }
+
+    #[tokio::test]
+    async fn seeds_import_replace_list_and_drop() {
+        let (repo, dir) = library().await;
+        let feed = feed_with_articles(&repo, "https://records.example", &["Glass Harbour live", "Quiet week"]).await;
+        let folder = ensure_folder(&repo, "music-ambient").await.unwrap();
+        put_feed_in_folder(&repo, &feed, &folder).await.unwrap();
+        let opts = parse_pick_flags("music-ambient", &[]).unwrap();
+        assert_eq!(picks(&repo, &opts).await.unwrap()["seeds_applied"], 0, "picks before any import");
+        assert_eq!(list_seeds(&repo, None).await.unwrap(), json!([]));
+        assert!(drop_seeds(&repo, "shelf").await.is_err());
+
+        let text = "{\"value\":\"Glass Harbour\",\"weight\":0.7}\n{\"value\":\"Other Name\",\"folder\":\"video-*\"}";
+        let report = import_seeds(&repo, "shelf", &parse_seeds("shelf", text, Some("music-*")).unwrap()).await.unwrap();
+        assert_eq!((report["imported"].as_u64(), report["replaced"].as_u64()), (Some(2), Some(0)));
+        assert_eq!(report["folders"], json!({ "music-*": 1, "video-*": 1 }));
+        let out = picks(&repo, &opts).await.unwrap();
+        assert_eq!(out["seeds_applied"], 1);
+        assert_eq!(out["picks"][0]["title"], "Glass Harbour live");
+        assert_eq!(out["picks"][0]["seed"], 0.7);
+        assert_eq!(list_rules(&repo).await.unwrap(), json!([]), "seeds are not rules");
+
+        let again = parse_seeds("shelf", "{\"value\":\"Other Name\"}", None).unwrap();
+        assert_eq!(import_seeds(&repo, "shelf", &again).await.unwrap()["replaced"], 2);
+        import_seeds(&repo, "films", &parse_seeds("films", "{\"value\":\"A Director\"}", None).unwrap()).await.unwrap();
+        let listed = list_seeds(&repo, None).await.unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+        assert_eq!((listed[1]["source"].as_str(), listed[1]["seeds"].as_i64()), (Some("shelf"), Some(1)));
+        assert_eq!(list_seeds(&repo, Some("shelf")).await.unwrap()["seeds"][0]["value"], "Other Name");
+        assert_eq!(picks(&repo, &opts).await.unwrap()["picks"][0]["seed"], 0.0);
+
+        assert_eq!(drop_seeds(&repo, "shelf").await.unwrap()["dropped"], 1);
+        assert!(list_seeds(&repo, Some("shelf")).await.is_err());
+        assert_eq!(list_seeds(&repo, None).await.unwrap().as_array().unwrap().len(), 1, "other sources stay");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn library() -> (Repository, std::path::PathBuf) {
