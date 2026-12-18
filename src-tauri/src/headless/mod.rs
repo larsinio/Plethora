@@ -17,10 +17,12 @@
 //!   plethora-headless [--db PATH] feeds move FEED --folder NAME
 //!   plethora-headless [--db PATH] run refresh-feeds [--force]
 //!   plethora-headless [--db PATH] taste list | like|dislike KIND VALUE [--feed FEED] | remove ID
+//!   plethora-headless [--db PATH] taste import FILE|- --source NAME [--folder PATTERN]
+//!   plethora-headless [--db PATH] taste seeds [SOURCE] | drop SOURCE
 //!   plethora-headless [--db PATH] picks FOLDER [--outlet NAME] [--limit N] [--days N]
 //!   plethora-headless [--db PATH] sent OUTLET ID...
 //!
-//! The funnel commands (folders, taste, picks, sent) live in `funnel.rs`.
+//! The funnel commands (folders, taste, seeds, picks, sent) live in `funnel.rs`.
 //!
 //! Exit codes: 0 ok, 1 fatal, 2 usage, 3 partial (some feeds failed, or some
 //! ids unknown to `sent`).
@@ -69,8 +71,14 @@ commands:
                                        a rule on author, title, tag or feed; global unless
                                        --feed names one feed (a feed rule needs --feed)
   taste remove ID                      drop a rule
+  taste import FILE --source NAME [--folder PATTERN]
+                                       weighted likes from a JSON Lines file (- for stdin), one
+                                       {\"value\", \"weight\", \"folder\"} a line, replacing that
+                                       source's seeds; PATTERN is a folder, a prefix (music-*) or *
+  taste seeds [SOURCE]                 the imported sources, or one source's seeds
+  taste drop SOURCE                    remove a source's seeds
   picks FOLDER [--outlet NAME] [--limit N] [--days N]
-                                       the folder's recent articles ranked by the rules, as JSON;
+                                       the folder's recent articles ranked by the rules and seeds;
                                        disliked ones and duplicate stories left out, and with
                                        --outlet, anything already sent there (reads only)
   sent OUTLET ID...                    mark articles sent to an outlet (tag sent:OUTLET)
@@ -182,6 +190,23 @@ async fn dispatch(db_override: Option<PathBuf>, command: &[&str]) -> Result<i32>
         ["taste", "remove", id] => {
             let repo = open_repository(db_override).await?;
             print_json(&funnel::remove_rule(&repo, id).await?);
+            Ok(EXIT_OK)
+        }
+        ["taste", "import", file, flags @ ..] => {
+            let (source, folder) = funnel::parse_import_flags(flags)?;
+            let seeds = funnel::parse_seeds(&source, &funnel::read_seed_file(file)?, folder.as_deref())?;
+            let repo = open_repository(db_override).await?;
+            print_json(&funnel::import_seeds(&repo, &source, &seeds).await?);
+            Ok(EXIT_OK)
+        }
+        ["taste", "seeds", rest @ ..] if rest.len() <= 1 => {
+            let repo = open_repository(db_override).await?;
+            print_json(&funnel::list_seeds(&repo, rest.first().copied()).await?);
+            Ok(EXIT_OK)
+        }
+        ["taste", "drop", source] => {
+            let repo = open_repository(db_override).await?;
+            print_json(&funnel::drop_seeds(&repo, source).await?);
             Ok(EXIT_OK)
         }
         ["picks", folder, flags @ ..] => {
