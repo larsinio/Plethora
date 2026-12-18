@@ -3,6 +3,7 @@ import { useDestinationAction } from "../../commandPalette/destinationActions";
 import { emitUserInteraction } from "../../lib/feedback/orchestrator";
 import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { clampMenuPosition } from "../../lib/contextMenus";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
@@ -30,6 +31,7 @@ import {
   ChartBar,
   Flag,
   Pause,
+  Play,
   Plus,
   SortAscending,
   Sparkle,
@@ -44,6 +46,13 @@ import {
   YoutubeLogo,
 } from "@phosphor-icons/react";
 import { useDocumentStore } from "../../stores/documentStore";
+import {
+  useSavedViewsStore,
+  isSavedViewModified,
+  type CompactDocumentFilter,
+  type SavedViewConfig,
+} from "../../stores/savedViewsStore";
+import { SavedViewsMenu } from "./SavedViewsMenu";
 import { useLibraryDocuments } from "../../hooks/useLibraryDocuments";
 import { useAudioEditionGenerationStore } from "../../stores/audioEditionGenerationStore";
 import { formatDuration } from "../../api/audiobooks";
@@ -57,7 +66,6 @@ import { useSmartTaggingQueueStore } from "../../stores/smartTaggingQueueStore";
 import { useShallow } from "zustand/react/shallow";
 import { useCollectionStore } from "../../stores/collectionStore";
 import { useStudyDeckStore } from "../../stores/studyDeckStore";
-import { AnnaArchiveSearch } from "../import/AnnaArchiveSearch";
 import { ItemCategoryEditor } from "../common/ItemCategoryEditor";
 import { CategoryManagementView } from "../common/CategoryManagementView";
 import { ArxivImportDialog } from "../import/ArxivImportDialog";
@@ -106,13 +114,13 @@ import {
 } from "../../api/documents";
 import { getAllLearningItems, type LearningItem } from "../../api/learning-items";
 import { getYouTubeThumbnail, extractYouTubeTimestamp } from "../../api/youtube";
-import { bulkSuspendItems } from "../../api/queue";
+import { bulkSuspendItems, bulkUnsuspendItems } from "../../api/queue";
 import { useMobileShell } from "../../hooks/useMobileShell";
 import { useLongPress } from "../../hooks/useLongPress";
 import { useIsActiveTab } from "../common/Tabs";
 import { invokeCommand, isTauri, isNativeAndroid, isNativeMobile } from "../../lib/tauri";
 import type { CaptureListingSource } from "../../api/capture-activity";
-import { observeAndroidStartupSurface } from "../../lib/startupDiagnostics";
+import { hasReleaseStartupTrace, observeStartupSurface } from "../../lib/startupDiagnostics";
 import { renderPdfCover } from "../../lib/pdfCoverRender";
 import { importAnkiPackageFromPicker, inferAnkiDeckNames } from "../../utils/ankiImport";
 import { useI18n } from "../../lib/i18n";
@@ -143,9 +151,6 @@ const ItemStatsModal = lazy(() =>
 );
 
 const MODE_STORAGE_KEY = "documentsViewMode";
-const SAVED_VIEWS_KEY = "documentsSavedViews";
-
-type CompactDocumentFilter = "all" | "priority" | "recent" | "active" | "parked" | "highlights" | "cards";
 
 function extractYouTubeId(urlOrId: string): string {
   if (!urlOrId) return "";
@@ -198,18 +203,6 @@ function coverFallbackGradient(fileType: Document["fileType"]): string {
     default: return "bg-gradient-to-br from-slate-900/60 via-slate-800/30 to-transparent";
   }
 }
-
-type SavedView = {
-  id: string;
-  name: string;
-  query: string;
-  sortKey: DocumentSortKey;
-  sortDirection: DocumentSortDirection;
-  mode: DocumentViewMode;
-  compactDocumentsView?: boolean;
-  showNextAction: boolean;
-  fileTypeFilter: string;
-};
 
 const defaultSortByKey: Record<DocumentSortKey, DocumentSortDirection> = {
   priority: "desc",
@@ -376,7 +369,6 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
   const [_collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
 
   const [showYouTubeImport, setShowYouTubeImport] = useState(false);
-  const [showAnnaArchiveSearch, setShowAnnaArchiveSearch] = useState(false);
   const [showArxivImport, setShowArxivImport] = useState(false);
   const [showWebArticleImport, setShowWebArticleImport] = useState(false);
   const [showAudiobookImport, setShowAudiobookImport] = useState(false);
@@ -387,22 +379,26 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
   const [youtubeUrl, setYoutubeUrl] = useState("");
   const [youtubeError, setYoutubeError] = useState<string | null>(null);
   const [youtubeLoading, setYoutubeLoading] = useState(false);
-  const [ytdlpAvailable, setYtdlpAvailable] = useState<boolean | null>(null);
-  const [ytdlpInstalling, setYtdlpInstalling] = useState(false);
-  const [ytdlpInstallMessage, setYtdlpInstallMessage] = useState<string | null>(null);
 
-  const [savedViews, setSavedViews] = useState<SavedView[]>(() => {
-    if (typeof window === "undefined") return [];
-    const stored = window.localStorage.getItem(SAVED_VIEWS_KEY);
-    if (!stored) return [];
-    try {
-      const parsed = JSON.parse(stored) as SavedView[];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
+  const savedViews = useSavedViewsStore((state) => state.savedViews);
+  const createSavedView = useSavedViewsStore((state) => state.createView);
+  const deleteSavedView = useSavedViewsStore((state) => state.deleteView);
+  const restoreSavedView = useSavedViewsStore((state) => state.restoreView);
+  const renameSavedView = useSavedViewsStore((state) => state.renameView);
+  const updateSavedView = useSavedViewsStore((state) => state.updateView);
+  const duplicateSavedView = useSavedViewsStore((state) => state.duplicateView);
+  const moveSavedView = useSavedViewsStore((state) => state.moveView);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const activeViewIdRef = useRef<string | null>(null);
+  activeViewIdRef.current = activeViewId;
+
+  useEffect(() => {
+    if (activeViewId && !savedViews.some((view) => view.id === activeViewId)) {
+      // If the active view was deleted (here or in another tab), clear only the
+      // active view pointer and preserve the user's current filters/layout.
+      setActiveViewId(null);
+    }
+  }, [activeViewId, savedViews]);
 
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -417,12 +413,12 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
   }, [isActiveTab, loadDocuments, activeCollectionId, allLibraryScope]);
 
   useEffect(() => {
-    if (!hasCompletedFirstLoad || isLoading || error || !isNativeAndroid() || !isActiveTab) return;
-    return observeAndroidStartupSurface({
+    if (!hasCompletedFirstLoad || isLoading || error || !isActiveTab) return;
+    return observeStartupSurface({
       surface: "documents",
       outcome: documents.length > 0 ? "populated" : "empty",
       documents: documents.length,
-    });
+    }, isNativeAndroid() || hasReleaseStartupTrace());
   }, [activeCollectionId, hasCompletedFirstLoad, isActiveTab, isLoading, error]);
 
   useEffect(() => {
@@ -437,41 +433,6 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
       window.localStorage.setItem(MODE_STORAGE_KEY, mode);
     }
   }, [mode]);
-
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem(SAVED_VIEWS_KEY, JSON.stringify(savedViews));
-    }
-  }, [savedViews]);
-
-  useEffect(() => {
-    if (!showYouTubeImport) return;
-    setYtdlpInstallMessage(null);
-    if (!isTauri() || isNativeMobile()) {
-      // yt-dlp can't be installed on native mobile (Android/iOS). Treat mobile
-      // like the PWA: don't gate the import on a yt-dlp check — the browser
-      // backend creates the document without it, and transcripts are fetched
-      // via the hosted readsync.org API.
-      setYtdlpAvailable(null);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const available = await invokeCommand<boolean>("check_ytdlp");
-        if (!cancelled) {
-          setYtdlpAvailable(available);
-          if (available) {
-            setYtdlpInstallMessage(null);
-          }
-        }
-      } catch {
-        if (!cancelled) {
-          setYtdlpAvailable(false);
-        }
-      }
-    })();
-  }, [showYouTubeImport]);
 
   useEffect(() => {
     const handleEscape = (e: KeyboardEvent) => {
@@ -527,7 +488,7 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
     return Array.from(cats).sort();
   }, [documents]);
 
-  const filteredDocuments = useMemo(() => {
+  const baseFilteredDocuments = useMemo(() => {
     let base = documents.filter((doc) => matchesDocumentSearch(doc, searchTokens));
     // Collection filtering is now handled by the backend (collection_id on documents)
     if (selectedFileType !== "all") {
@@ -536,6 +497,11 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
     if (selectedCategory !== "all") {
       base = base.filter((doc) => (doc.category ?? "") === selectedCategory);
     }
+    return base;
+  }, [documents, searchTokens, selectedCategory, selectedFileType]);
+
+  const filteredDocuments = useMemo(() => {
+    let base = baseFilteredDocuments;
     if (compactDocumentsView && compactFilter !== "all") {
       base = base.filter((doc) => {
         switch (compactFilter) {
@@ -547,6 +513,8 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
             return (doc.progressPercent ?? 0) > 0 || doc.extractCount > 0 || doc.learningItemCount > 0;
           case "parked":
             return doc.isArchived || getPriorityTier(doc) === "low";
+          case "suspended":
+            return Boolean(doc.isDismissed);
           case "highlights":
             return doc.extractCount > 0;
           case "cards":
@@ -557,7 +525,7 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
       });
     }
     return base;
-  }, [compactDocumentsView, compactFilter, documents, searchTokens, selectedCategory, selectedFileType]);
+  }, [baseFilteredDocuments, compactDocumentsView, compactFilter]);
 
   const sortedDocuments = useMemo(() => {
     return sortDocuments(filteredDocuments, sortKey, sortDirection);
@@ -634,9 +602,9 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
     })();
 
     async function resolveOneDocumentCover(doc: Document): Promise<void> {
-      // Step 1: backend resolver (embedded image / YouTube / Anna's Archive).
+      // Step 1: backend resolver (embedded image / YouTube).
       // For PDFs already marked "fallback" we know this found nothing before,
-      // so skip straight to the render path and avoid re-querying Anna.
+      // so skip straight to the render path.
       let resolved = doc;
       if (doc.fileType !== "pdf" || doc.coverImageSource !== "fallback") {
         const updated = await resolveDocumentCover(doc.id);
@@ -851,10 +819,6 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
       setYoutubeError(t("documentsView.pleaseEnterYoutubeUrl"));
       return;
     }
-    if (isTauri() && !isNativeMobile() && ytdlpAvailable === false) {
-      setYoutubeError(t("documentsView.ytdlpNotInstalled"));
-      return;
-    }
     setYoutubeLoading(true);
     setYoutubeError(null);
     try {
@@ -880,23 +844,6 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
       setYoutubeError(err instanceof Error ? err.message : "Failed to import YouTube video");
     } finally {
       setYoutubeLoading(false);
-    }
-  };
-
-  const handleInstallYtdlp = async () => {
-    setYtdlpInstalling(true);
-    setYoutubeError(null);
-    setYtdlpInstallMessage(null);
-    try {
-      const version = await invokeCommand<string>("setup_ytdlp_auto");
-      setYtdlpAvailable(true);
-      setYtdlpInstallMessage(`yt-dlp installed (${version}).`);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to install yt-dlp";
-      setYtdlpAvailable(false);
-      setYoutubeError(message);
-    } finally {
-      setYtdlpInstalling(false);
     }
   };
 
@@ -1222,6 +1169,34 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
     }
   };
 
+  const handleBulkUnsuspend = async (idsOverride?: string[]) => {
+    const usingSelection = idsOverride === undefined;
+    const ids = idsOverride ?? Array.from(selectedIds);
+    if (ids.length === 0) return;
+    try {
+      const result = await bulkUnsuspendItems(ids);
+      if (usingSelection) {
+        finishBulkAction(
+          "Unsuspend",
+          result.succeeded,
+          result.failed.map((id, index) => ({ id, reason: result.errors[index] ?? id })),
+        );
+      } else if (result.failed.length > 0) {
+        emitUserInteraction(result.succeeded.length ? "feedback.warning" : "action.failed");
+        toast.error("Unsuspend", result.errors[0] ?? result.failed[0]);
+      } else {
+        emitUserInteraction("action.committed");
+        toast.success(
+          "Unsuspend",
+          t("documentsView.bulkSucceeded", { count: result.succeeded.length }),
+        );
+      }
+      await loadDocuments();
+    } catch (error) {
+      toast.error("Unsuspend", error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const handleSort = (key: DocumentSortKey) => {
     if (sortKey === key) {
       setSortDirection(sortDirection === "asc" ? "desc" : "asc");
@@ -1240,6 +1215,14 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
     const handler = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) {
+        return;
+      }
+
+      const docSearchCombo = getShortcutCombo("doc.search");
+      if (docSearchCombo && eventMatchesCombo(event, docSearchCombo)) {
+        event.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
         return;
       }
 
@@ -1310,41 +1293,109 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
     return () => window.removeEventListener("keydown", handler);
   }, [activeDocument, activeId, mode, onOpenDocument, selectedIds, sortedDocuments, updateDocument]);
 
+  const currentViewConfig: SavedViewConfig = {
+    query: searchInput,
+    sortKey,
+    sortDirection,
+    mode,
+    compactDocumentsView,
+    showNextAction,
+    fileTypeFilter: selectedFileType,
+    categoryFilter: selectedCategory,
+    compactFilter,
+  };
+
+  const activeSavedView = activeViewId
+    ? savedViews.find((view) => view.id === activeViewId) ?? null
+    : null;
+  const isActiveViewModified = activeSavedView
+    ? isSavedViewModified(activeSavedView, currentViewConfig)
+    : false;
+
   const handleSaveView = async () => {
     const name = (await modal.prompt(t("documentsView.nameViewPrompt")))?.trim();
     if (!name) return;
-    const view: SavedView = {
-      id: `${Date.now()}`,
-      name,
-      query: searchInput,
-      sortKey,
-      sortDirection,
-      mode,
-      compactDocumentsView,
-      showNextAction,
-      fileTypeFilter: selectedFileType,
-    };
-    setSavedViews((prev) => [...prev, view]);
-    setActiveViewId(view.id);
+    const view = createSavedView(name, currentViewConfig);
+    if (view) {
+      setActiveViewId(view.id);
+    }
   };
 
   const handleApplyView = (viewId: string) => {
     if (!viewId) {
       setActiveViewId(null);
-      setSelectedFileType("all");
       return;
     }
     const view = savedViews.find((item) => item.id === viewId);
     if (!view) return;
-    setSearchInput(view.query);
-    setDebouncedSearch(view.query);
+    setSearchInput(view.query ?? "");
+    setDebouncedSearch(view.query ?? "");
     setSortKey(view.sortKey);
     setSortDirection(view.sortDirection);
     setMode(view.mode);
     updateSettingsCategory("interface", { compactDocumentsView: view.compactDocumentsView ?? false });
     setShowNextAction(view.showNextAction);
     setSelectedFileType(view.fileTypeFilter ?? "all");
+    setSelectedCategory(view.categoryFilter ?? "all");
+    setCompactFilter(view.compactFilter ?? "all");
     setActiveViewId(view.id);
+  };
+
+  const handleClearActiveView = () => {
+    setActiveViewId(null);
+  };
+
+  const handleRenameView = async (viewId: string) => {
+    const existing = savedViews.find((item) => item.id === viewId);
+    if (!existing) return;
+    const nextName = (
+      await modal.prompt(t("documentsView.renameViewPrompt"), existing.name, t("documentsView.renameView"))
+    )?.trim();
+    if (!nextName || nextName === existing.name) return;
+    renameSavedView(viewId, nextName);
+  };
+
+  const handleUpdateView = (viewId: string) => {
+    const updated = updateSavedView(viewId, currentViewConfig);
+    if (updated) {
+      toast.success(t("documentsView.viewUpdated"));
+    }
+  };
+
+  const handleDuplicateView = (viewId: string) => {
+    const duplicated = duplicateSavedView(viewId, t("documentsView.copyLabel"));
+    if (duplicated) {
+      toast.success(t("documentsView.viewDuplicated"));
+    }
+  };
+
+  const handleMoveView = (viewId: string, direction: "up" | "down") => {
+    moveSavedView(viewId, direction);
+  };
+
+  const handleDeleteView = (viewId: string) => {
+    const wasActive = activeViewIdRef.current === viewId;
+    const result = deleteSavedView(viewId);
+    if (!result) return;
+    if (wasActive) {
+      // Clear only the active view ID; preserve current filters, search, sort, and layout.
+      setActiveViewId(null);
+    }
+    toast.success(
+      t("documentsView.viewDeleted", { name: result.deletedView.name }),
+      undefined,
+      {
+        action: {
+          label: t("documentsView.undo"),
+          onClick: () => {
+            const restored = restoreSavedView(result.deletedView, result.index);
+            if (restored && wasActive && activeViewIdRef.current === null) {
+              setActiveViewId(result.deletedView.id);
+            }
+          },
+        },
+      }
+    );
   };
 
   const handleViewModeChange = (nextMode: DocumentViewMode) => {
@@ -1499,11 +1550,19 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
               </button>
 
               {/* Saved Views */}
-              <MobileSavedViewsMenu
+              <SavedViewsMenu
+                variant="mobile"
                 savedViews={savedViews}
                 activeViewId={activeViewId}
+                isActiveViewModified={isActiveViewModified}
                 onApplyView={handleApplyView}
+                onClearActiveView={handleClearActiveView}
                 onSaveView={handleSaveView}
+                onRenameView={handleRenameView}
+                onUpdateView={handleUpdateView}
+                onDuplicateView={handleDuplicateView}
+                onMoveView={handleMoveView}
+                onDeleteView={handleDeleteView}
               />
             </div>
 
@@ -1602,43 +1661,20 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
               </button>
 
               {/* Saved Views */}
-              <div className="flex items-center gap-2">
-                <div className="relative">
-                  <select
-                    value={activeViewId ?? ""}
-                    onChange={(event) => handleApplyView(event.target.value)}
-                    className="pl-3 pr-7 py-2.5 bg-background border border-border rounded-lg text-sm text-foreground appearance-none cursor-pointer focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
-                  >
-                    <option value="">{t("documentsView.savedViews")}</option>
-                    {savedViews.map((view) => (
-                      <option key={view.id} value={view.id}>
-                        {view.name}
-                      </option>
-                    ))}
-                  </select>
-                  <div className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
-                    <svg
-                      className="w-4 h-4 text-muted-foreground"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth={2}
-                        d="M19 9l-7 7-7-7"
-                      />
-                    </svg>
-                  </div>
-                </div>
-                <button
-                  onClick={handleSaveView}
-                  className="px-3 py-2.5 bg-muted text-foreground rounded-lg text-sm hover:bg-muted/80 transition-colors"
-                >
-                  {t("documentsView.saveView")}
-                </button>
-              </div>
+              <SavedViewsMenu
+                variant="desktop"
+                savedViews={savedViews}
+                activeViewId={activeViewId}
+                isActiveViewModified={isActiveViewModified}
+                onApplyView={handleApplyView}
+                onClearActiveView={handleClearActiveView}
+                onSaveView={handleSaveView}
+                onRenameView={handleRenameView}
+                onUpdateView={handleUpdateView}
+                onDuplicateView={handleDuplicateView}
+                onMoveView={handleMoveView}
+                onDeleteView={handleDeleteView}
+              />
             </div>
           </div>
         </div>
@@ -1724,12 +1760,22 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
               icon: <Flag className="w-3.5 h-3.5" />,
               onClick: handleBulkReprioritize,
             },
-            {
-              id: "suspend",
-              label: t("documentsView.suspend"),
-              icon: <Pause className="w-3.5 h-3.5" />,
-              onClick: () => void handleBulkSuspend(),
-            },
+            ...(documents.some((d) => selectedIds.has(d.id) && !d.isDismissed)
+              ? [{
+                  id: "suspend",
+                  label: t("documentsView.suspend"),
+                  icon: <Pause className="w-3.5 h-3.5" />,
+                  onClick: () => void handleBulkSuspend(),
+                }]
+              : []),
+            ...(documents.some((d) => selectedIds.has(d.id) && Boolean(d.isDismissed))
+              ? [{
+                  id: "unsuspend",
+                  label: "Unsuspend",
+                  icon: <Play className="w-3.5 h-3.5" />,
+                  onClick: () => void handleBulkUnsuspend(),
+                }]
+              : []),
             {
               id: "archive",
               label: t("documentsView.archive"),
@@ -1798,7 +1844,7 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
               </div>
             ) : compactDocumentsView ? (
               <CompactLibraryView
-                documents={documents}
+                documents={baseFilteredDocuments}
                 sortedDocuments={sortedDocuments}
                 isLoading={isLoading}
                 hasCompletedFirstLoad={hasCompletedFirstLoad}
@@ -1822,7 +1868,13 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
                 onClearSearch={() => setSearchInput("")}
                 onImport={handleImport}
                 onImportFolder={handleImportFolder}
-                onClearFilter={() => setCompactFilter("all")}
+                onClearFilter={() => {
+                  setCompactFilter("all");
+                  setSelectedCategory("all");
+                  setSelectedFileType("all");
+                  setSearchInput("");
+                  setDebouncedSearch("");
+                }}
                 cardResults={cardResults}
                 onUpdate={updateDocument}
                 onOpenPopup={(doc) => void priorityPopup.open([doc.id], [doc])}
@@ -2055,9 +2107,17 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
 
           {/* List mode context menu (rendered via portal) */}
           {listCtxDoc && createPortal(
+            (() => {
+              const clampedPos = clampMenuPosition(
+                listCtxDoc.pos.x,
+                listCtxDoc.pos.y,
+                { w: 220, h: 320 },
+                { w: window.innerWidth, h: window.innerHeight },
+              );
+              return (
             <Fragment>
               <div className="fixed inset-0 z-[9998]" onContextMenu={(e) => { e.preventDefault(); setListCtxDoc(null); }} onClick={() => setListCtxDoc(null)} />
-              <div ref={listCtxRef} role="menu" className="fixed z-[9999] bg-popover border border-border rounded-lg shadow-xl py-1 min-w-[200px]" style={{ left: listCtxDoc.pos.x, top: listCtxDoc.pos.y }}>
+              <div ref={listCtxRef} role="menu" className="fixed z-[9999] bg-popover border border-border rounded-lg shadow-xl py-1 min-w-[200px]" style={{ left: clampedPos.x, top: clampedPos.y }}>
                 <button
                   className="flex items-center gap-2.5 w-full text-left px-3 py-1.5 text-sm hover:bg-muted text-foreground"
                   onClick={() => { setListCtxDoc(null); onOpenDocument?.(listCtxDoc.doc); }}
@@ -2187,11 +2247,24 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
                     const clicked = listCtxDoc.doc;
                     setListCtxDoc(null);
                     const inSelection = selectedIds.has(clicked.id);
-                    void handleBulkSuspend(inSelection ? undefined : [clicked.id]);
+                    if (clicked.isDismissed) {
+                      void handleBulkUnsuspend(inSelection ? undefined : [clicked.id]);
+                    } else {
+                      void handleBulkSuspend(inSelection ? undefined : [clicked.id]);
+                    }
                   }}
                 >
-                  <Pause className="h-3.5 w-3.5 text-muted-foreground" />
-                  {t("documentsView.suspend")}
+                  {listCtxDoc.doc.isDismissed ? (
+                    <>
+                      <Play className="h-3.5 w-3.5 text-muted-foreground" />
+                      Unsuspend
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="h-3.5 w-3.5 text-muted-foreground" />
+                      {t("documentsView.suspend")}
+                    </>
+                  )}
                 </button>
                 <button
                   className="flex items-center gap-2.5 w-full text-left px-3 py-1.5 text-sm hover:bg-muted text-foreground"
@@ -2213,7 +2286,9 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
                   Delete
                 </button>
               </div>
-            </Fragment>,
+            </Fragment>
+              );
+            })(),
             document.body
           )}
 
@@ -2476,57 +2551,6 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
                   </div>
                 )}
 
-                {ytdlpAvailable === false && (
-                  <div className="p-3 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive">
-                    <div className="flex items-start gap-2">
-                      <WarningCircle className="w-4 h-4 mt-0.5" />
-                      <div className="text-sm">
-                        <div>{t("documentsView.ytDlpMissing")}</div>
-                        <div className="mt-2 flex flex-wrap items-center gap-2">
-                          <button
-                            onClick={handleInstallYtdlp}
-                            disabled={!isTauri() || ytdlpInstalling}
-                            className="px-3 py-1.5 bg-destructive text-destructive-foreground rounded-md hover:opacity-90 disabled:opacity-50 flex items-center gap-2"
-                          >
-                            {ytdlpInstalling ? (
-                              <CircleNotch className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <Download className="w-4 h-4" />
-                            )}
-                            {ytdlpInstalling
-                              ? t("documentsView.installing")
-                              : t("documentsView.installYtdlp")}
-                          </button>
-                          <a
-                            href="https://github.com/yt-dlp/yt-dlp#installation"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="underline text-sm"
-                          >
-                            {t("documentsView.manualInstallGuide")}
-                          </a>
-                        </div>
-                        {!isTauri() && (
-                          <div className="mt-2 text-xs text-destructive/80">
-                            {t("documentsView.oneClickInstallDesktop")}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {ytdlpInstallMessage && (
-                  <div className="p-3 bg-success/10 border border-success/20 rounded-lg flex items-center gap-2 text-success text-sm">
-                    <Check className="w-4 h-4" />
-                    <span>{ytdlpInstallMessage}</span>
-                  </div>
-                )}
-
-                <div className="text-xs text-muted-foreground">
-                  {t("documentsView.ytdlpRequiredNote")}
-                </div>
-
                 <div className="flex justify-end gap-2">
                   <button
                     onClick={() => {
@@ -2549,28 +2573,6 @@ export function DocumentsView({ onOpenDocument, onViewExtracts, onReadAlong, ena
                   </button>
                 </div>
               </div>
-            </div>
-          </div>
-        )}
-
-        {showAnnaArchiveSearch && (
-          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-            <div className="bg-card border border-border rounded-lg w-full max-w-4xl max-h-[90vh] overflow-auto">
-              <AnnaArchiveSearch
-                onImportComplete={async (path) => {
-                  // After download, trigger document import from the downloaded path
-                  try {
-                    const imported = await importFromFiles([path]);
-                    if (onOpenDocument && imported.length > 0) {
-                      onOpenDocument(imported[0]);
-                    }
-                  } catch (error) {
-                    console.error("Failed to import downloaded book:", error);
-                  }
-                  setShowAnnaArchiveSearch(false);
-                }}
-                onClose={() => setShowAnnaArchiveSearch(false)}
-              />
             </div>
           </div>
         )}
@@ -3025,6 +3027,7 @@ function CompactLibraryView({
         (doc) => (doc.progressPercent ?? 0) > 0 || doc.extractCount > 0 || doc.learningItemCount > 0
       ).length,
       parked: documents.filter((doc) => doc.isArchived || getPriorityTier(doc) === "low").length,
+      suspended: documents.filter((doc) => Boolean(doc.isDismissed)).length,
       highlights: documents.filter((doc) => doc.extractCount > 0).length,
       cards: documents.filter((doc) => doc.learningItemCount > 0).length,
     };
@@ -3044,6 +3047,7 @@ function CompactLibraryView({
     { id: "recent", label: t("documentsView.recentlyImported"), icon: Clock },
     { id: "active", label: t("documentsView.activeReading"), icon: BookOpen },
     { id: "parked", label: t("documentsView.parked"), icon: FolderOpen },
+    { id: "suspended", label: "Suspended", icon: Pause },
   ];
 
   const secondaryFilters: Array<{
@@ -3544,6 +3548,11 @@ function CompactDocumentRow({
             <span>{doc.learningItemCount} {t("documentsView.cardsShort")}</span>
             <span>{formatRelativeTime(getLastTouched(doc))}</span>
             <DueDateBadge doc={doc} />
+            {doc.isDismissed && (
+              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
+                Suspended
+              </span>
+            )}
             <DocumentAudioEditionIndicator docId={doc.id} />
           </div>
           <div className="mt-2 flex items-center justify-between gap-2">
@@ -4337,9 +4346,17 @@ function LibraryCard({
 
       {/* Context Menu (rendered via portal) */}
       {ctxPos && createPortal(
+        (() => {
+          const clampedPos = clampMenuPosition(
+            ctxPos.x,
+            ctxPos.y,
+            { w: 220, h: 320 },
+            { w: window.innerWidth, h: window.innerHeight },
+          );
+          return (
         <Fragment>
           <div className="fixed inset-0 z-[9998]" onContextMenu={(e) => { e.preventDefault(); setCtxPos(null); }} />
-          <div ref={menuRef} role="menu" className="fixed z-[9999] bg-popover border border-border rounded-lg shadow-xl py-1 min-w-[200px]" style={{ left: ctxPos.x, top: ctxPos.y }}>
+          <div ref={menuRef} role="menu" className="fixed z-[9999] bg-popover border border-border rounded-lg shadow-xl py-1 min-w-[200px]" style={{ left: clampedPos.x, top: clampedPos.y }}>
             {menuItems.map((item, i) =>
               item.divider ? (
                 <div key={i} className="h-px bg-border my-1" />
@@ -4355,7 +4372,9 @@ function LibraryCard({
               )
             )}
           </div>
-        </Fragment>,
+        </Fragment>
+          );
+        })(),
         document.body
       )}
 
@@ -4444,7 +4463,6 @@ interface MobileImportMenuProps {
   onArxivClick: () => void;
   onWebArticleClick: () => void;
   onAudiobookClick: () => void;
-  onAnnaArchiveClick: () => void;
   onFolderClick?: () => void;
 }
 
@@ -4454,7 +4472,6 @@ function MobileImportMenu({
   onArxivClick,
   onWebArticleClick,
   onAudiobookClick,
-  onAnnaArchiveClick,
   onFolderClick,
 }: MobileImportMenuProps) {
   const { t } = useI18n();
@@ -4549,161 +4566,6 @@ function MobileImportMenu({
             </button>
           )}
 
-          {(false as boolean) && isTauri() && (
-            <>
-              <div className="my-1 border-t border-border" />
-              <button
-                onClick={() => handleAction(onAnnaArchiveClick)}
-                className="w-full px-3 py-2.5 flex items-center gap-3 text-sm text-foreground hover:bg-muted/60 transition-colors"
-              >
-                <div className="w-8 h-8 rounded-lg bg-purple-500/10 flex items-center justify-center flex-shrink-0">
-                  <BookOpen className="w-4 h-4 text-purple-500" />
-                </div>
-                <span>{t("documentsView.annasArchive")}</span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/**
- * Mobile Saved Views Menu
- *
- * A compact dropdown for saved views on mobile devices.
- * Consolidates view selection and save functionality.
- */
-interface MobileSavedViewsMenuProps {
-  savedViews: SavedView[];
-  activeViewId: string | null;
-  onApplyView: (viewId: string) => void;
-  onSaveView: () => void;
-}
-
-function MobileSavedViewsMenu({
-  savedViews,
-  activeViewId,
-  onApplyView,
-  onSaveView,
-}: MobileSavedViewsMenuProps) {
-  const { t } = useI18n();
-  const [isOpen, setIsOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const activeView = savedViews.find((v) => v.id === activeViewId);
-
-  useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
-      if (menuRef.current && event.target instanceof Node && !menuRef.current.contains(event.target)) {
-        setIsOpen(false);
-      }
-    }
-    if (isOpen) {
-      document.addEventListener("mousedown", handleClickOutside);
-      return () => document.removeEventListener("mousedown", handleClickOutside);
-    }
-  }, [isOpen]);
-
-  return (
-    <div className="relative flex-1" ref={menuRef}>
-      <button
-        onClick={() => setIsOpen(!isOpen)}
-        className={`w-full px-3 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors min-h-[44px] ${
-          activeView
-            ? "bg-primary/10 text-primary border border-primary/20"
-            : "bg-background border border-border text-foreground hover:bg-muted/60"
-        }`}
-        aria-label={t("documentsView.savedViews")}
-        aria-expanded={isOpen}
-      >
-        <span className="truncate">{activeView?.name ?? t("documentsView.savedViews")}</span>
-        <svg
-          className={`w-4 h-4 flex-shrink-0 transition-transform ${isOpen ? "rotate-180" : ""}`}
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-        >
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-        </svg>
-      </button>
-
-      {isOpen && (
-        <div className="absolute right-0 top-full mt-1 w-56 bg-card border border-border rounded-xl shadow-lg z-50 py-1.5 animate-in fade-in slide-in-from-top-1">
-          <button
-            onClick={() => {
-              onSaveView();
-              setIsOpen(false);
-            }}
-            className="w-full px-3 py-2.5 flex items-center gap-3 text-sm text-primary hover:bg-primary/5 transition-colors"
-          >
-            <div className="w-8 h-8 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
-              <Plus className="w-4 h-4" />
-            </div>
-            <span className="font-medium">{t("documentsView.saveCurrentView")}</span>
-          </button>
-
-          {savedViews.length > 0 && <div className="my-1 border-t border-border" />}
-
-          <div className="max-h-48 overflow-y-auto">
-            {savedViews.length === 0 ? (
-              <div className="px-3 py-4 text-sm text-muted-foreground text-center">
-                {t("documentsView.noSavedViews")}
-              </div>
-            ) : (
-              savedViews.map((view) => (
-                <button
-                  key={view.id}
-                  onClick={() => {
-                    onApplyView(view.id);
-                    setIsOpen(false);
-                  }}
-                  className={`w-full px-3 py-2.5 flex items-center gap-3 text-sm transition-colors ${
-                    activeViewId === view.id
-                      ? "bg-primary/5 text-primary"
-                      : "text-foreground hover:bg-muted/60"
-                  }`}
-                >
-                  <div
-                    className={`w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${
-                      activeViewId === view.id ? "bg-primary/10" : "bg-muted"
-                    }`}
-                  >
-                    {view.compactDocumentsView ? (
-                      <Columns
-                        className={`w-4 h-4 ${activeViewId === view.id ? "text-primary" : "text-muted-foreground"}`}
-                      />
-                    ) : view.mode === "grid" ? (
-                      <GridFour
-                        className={`w-4 h-4 ${activeViewId === view.id ? "text-primary" : "text-muted-foreground"}`}
-                      />
-                    ) : (
-                      <List
-                        className={`w-4 h-4 ${activeViewId === view.id ? "text-primary" : "text-muted-foreground"}`}
-                      />
-                    )}
-                  </div>
-                  <span className="truncate">{view.name}</span>
-                  {activeViewId === view.id && <Check className="w-4 h-4 ml-auto flex-shrink-0" />}
-                </button>
-              ))
-            )}
-          </div>
-
-          {savedViews.length > 0 && (
-            <>
-              <div className="my-1 border-t border-border" />
-              <button
-                onClick={() => {
-                  onApplyView("");
-                  setIsOpen(false);
-                }}
-                className="w-full px-3 py-2 text-sm text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
-              >
-                {t("documentsView.resetToDefault")}
-              </button>
-            </>
-          )}
         </div>
       )}
     </div>

@@ -43,6 +43,7 @@ import {
   type TTSStartAnchor,
 } from "../../utils/readerSpeechIndex";
 import {
+  synthesizeWordTimings,
   type WordTiming,
 } from "../../utils/wordTimings";
 import { startTimedTextWordTracking } from "../../lib/timedText/wordTrackingLoop";
@@ -113,12 +114,8 @@ interface ReaderTTSControlsProps {
   docType?: "pdf" | "epub" | "scroll";
   /** Called when the active chunk changes (useful for auto-scroll / position sync) */
   onChunkChange?: (chunkIndex: number, scrollPercent: number) => void;
-  /** Whether word highlighting is enabled */
-  highlightEnabled?: boolean;
   /** Force chunk-level highlighting (scanned PDF, no word anchors). */
   chunkLevelHighlight?: boolean;
-  /** Called when highlight toggle is clicked */
-  onHighlightToggle?: () => void;
   /** Whether auto-scroll is paused (user scrolled manually) */
   autoScrollPaused?: boolean;
   /** Called when user clicks re-center */
@@ -135,16 +132,15 @@ interface ReaderTTSControlsProps {
   sectionContainers?: Map<string, HTMLElement> | null;
   /** Resolve an EPUB CFI to a speech source anchor (selections, TOC targets). */
   cfiToEpubAnchor?: (cfi: string) => SourceAnchor | null;
-  /** Ref for the element to highlight text in */
-  highlightContainerRef?: React.RefObject<HTMLElement | null>;
-  /** Iframe window for EPUB and HTML document readers */
-  iframeWindow?: Window | null;
+  /** Mounted root used to extract the narrated text. */
+  highlightContainer?: HTMLElement | null;
   /**
    * Document identity for TTS listening-position persistence (#2): saves are
    * keyed per document+profile and restored as the level-4 "saved position".
    * When absent, no listening position is persisted.
    */
   documentId?: string | null;
+  documentLanguage?: string | null;
   /**
    * Called to create an extract from the current spoken text (e.g. via hotkey 'E').
    */
@@ -191,18 +187,16 @@ function ReaderTTSControls({
   startPosition,
   docType = "scroll",
   onChunkChange,
-  highlightEnabled = false,
   chunkLevelHighlight = false,
-  onHighlightToggle,
   autoScrollPaused = false,
   onReCenter,
   resolveViewportAnchor,
   resolvePositionAnchor,
   sectionContainers,
   cfiToEpubAnchor,
-  highlightContainerRef,
-  iframeWindow,
+  highlightContainer,
   documentId,
+  documentLanguage,
   onCreateExtract,
   onDaqeProgress,
   enableHotkeys = true,
@@ -215,6 +209,7 @@ ref: React.ForwardedRef<ReaderTTSHandle>
   const settings = useSettingsStore((state) => state.settings);
   const updateSettings = useSettingsStore((state) => state.updateSettings);
   const ttsEnabled = tts?.enabled;
+  const highlightEnabled = tts?.highlightSpokenWord ?? true;
   const isSystemProvider = tts?.provider === "system";
   // Native Android provider: playback is owned by the native plugin
   // (sherpa-onnx → AudioTrack). It does its own chunking/prefetching, so like
@@ -232,7 +227,9 @@ ref: React.ForwardedRef<ReaderTTSHandle>
   }, [tts, systemVoiceProfiles]);
   // Currently-active SpeechSynthesisUtterance (system provider only).
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
-  const [playbackRate, setPlaybackRate] = useState(1);
+  const configuredRate = tts?.provider === "pocket" ? tts.providers?.pocket?.pocketSpeed ?? 1 : 1;
+  const [playbackRate, setPlaybackRate] = useState(configuredRate);
+  useEffect(() => setPlaybackRate(configuredRate), [configuredRate]);
   const playbackRateRef = useRef(playbackRate);
   playbackRateRef.current = playbackRate;
   const listeningDurationSecRef = useRef(0);
@@ -364,17 +361,10 @@ ref: React.ForwardedRef<ReaderTTSHandle>
   const { reducedMotion } = usePresentation();
   const isEink = useIsEink();
   const followSpokenWord = tts?.followSpokenWord ?? true;
-  const followContainers = useMemo(() => {
-    const list: Array<HTMLElement | null> = [
-      highlightContainerRef?.current ?? null,
-      iframeWindow?.document?.body ?? null,
-    ];
-    if (sectionContainers) {
-      for (const el of sectionContainers.values()) list.push(el);
-    }
-    return list;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [highlightContainerRef?.current, iframeWindow, sectionContainers]);
+  const followContainers = useMemo(
+    () => [highlightContainer ?? null, ...(sectionContainers?.values() ?? [])],
+    [highlightContainer, sectionContainers],
+  );
   const { pausedByUser: followPausedByUser, reCenter: followReCenter } = useSpokenWordFollow({
     enabled: followSpokenWord,
     // Active through a pause (the hook's contract is "playing or paused
@@ -464,6 +454,30 @@ ref: React.ForwardedRef<ReaderTTSHandle>
   );
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
+
+  // Voices without word callbacks expose only utterance or sentence starts.
+  // Advance a softer highlight at the requested rate until an engine word
+  // event takes over. Pausing cancels the next transition.
+  const spokenText = playlist[chunkIndex]?.text;
+  useEffect(() => {
+    if (!spokenText || !activeTimingApproximate || !isPlaying || isPaused ||
+        !(isSystemProvider || isAndroidProvider)) return;
+    const playId = playbackIdRef.current;
+    const count = playlistRef.current[chunkIndex]?.words.length ?? 0;
+    const timings = synthesizeWordTimings(spokenText, 0, count * 60 / (150 * playbackRate));
+    let word = canonicalRef.current.wordIndex;
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      if (!timings[word + 1]) return;
+      timer = setTimeout(() => {
+        if (playbackIdRef.current !== playId || !mountedRef.current || isPausedRef.current) return;
+        commitWord(++word, null);
+        schedule();
+      }, timings[word + 1].start_ms - timings[word].start_ms);
+    };
+    schedule();
+    return () => clearTimeout(timer);
+  }, [activeTimingApproximate, chunkIndex, commitWord, isAndroidProvider, isPaused, isPlaying, isSystemProvider, playbackRate, spokenText]);
 
   const applySessionLeading = useCallback(
     (leading: { chunkIndex: number; chunk: TTSChunk } | null) => {
@@ -631,9 +645,13 @@ ref: React.ForwardedRef<ReaderTTSHandle>
     },
   });
 
+  const pendingPocketRequests = useRef(new Set<AbortController>());
   const cancelPendingGenerationRef = useRef(() => {
+    for (const request of pendingPocketRequests.current) request.abort();
+    pendingPocketRequests.current.clear();
     bufferMgrRef.current.reset();
   });
+  useEffect(() => () => cancelPendingGenerationRef.current(), []);
 
   // Create a text fingerprint to detect when content actually changes. Uses the
   // persistence module's fingerprint (folded head/tail + length) so the reset
@@ -1041,6 +1059,8 @@ ref: React.ForwardedRef<ReaderTTSHandle>
       }
 
       const epoch = playbackIdRef.current;
+      const generation = tts?.provider === "pocket" ? new AbortController() : undefined;
+      if (generation) pendingPocketRequests.current.add(generation);
       try {
         setBufferStatus((prev) => new Map(prev).set(index, "loading"));
         // Session epoch: a retarget/stop/voice change while this request is in
@@ -1053,6 +1073,7 @@ ref: React.ForwardedRef<ReaderTTSHandle>
           text: chunkText,
           voiceId: effectiveVoiceId,
           includeTimings: true,
+          ...(generation ? { signal: generation.signal, language: documentLanguage ?? undefined } : {}),
         });
 
         if (!mountedRef.current || playbackIdRef.current !== epoch) {
@@ -1090,9 +1111,11 @@ ref: React.ForwardedRef<ReaderTTSHandle>
         bufferMgrRef.current.activeGenCount = Math.max(0, bufferMgrRef.current.activeGenCount - 1);
         bufferMgrRef.current.queuedIndices.delete(index);
         return null;
+      } finally {
+        if (generation) pendingPocketRequests.current.delete(generation);
       }
     },
-    [playlist, settings, voiceId]
+    [playlist, settings, voiceId, documentLanguage, tts?.provider]
   );
 
   // Pre-buffer upcoming chunks — unified waterfall for all providers
@@ -1204,10 +1227,12 @@ ref: React.ForwardedRef<ReaderTTSHandle>
           setIsPlaying(true);
           setIsPaused(false);
           commitWord(0, null);
+          setActiveTimingApproximate(true);
         };
         utterance.onboundary = (event) => {
           if (!mountedRef.current || playbackIdRef.current !== playId) return;
-          if (typeof event.charIndex === "number") {
+          if (!isPausedRef.current && event.name !== "sentence" && typeof event.charIndex === "number") {
+            setActiveTimingApproximate(false);
             commitWord(charIndexToWordIndex(chunkText, event.charIndex), null);
           }
         };
@@ -1255,6 +1280,7 @@ ref: React.ForwardedRef<ReaderTTSHandle>
       // we use those to drive chunk highlight and auto-advance.
       if (isAndroidProvider && isAndroidTtsAvailable()) {
         const remaining = list.slice(index).map((c) => c.text);
+        setActiveTimingApproximate(false);
         setIsPlaying(true);
         setIsPaused(false);
         setIsBuffering(false);
@@ -1273,8 +1299,12 @@ ref: React.ForwardedRef<ReaderTTSHandle>
         };
         const nativeUnsub: Array<() => void> = [];
         nativeUnsub.push(
-          await onNativePlaybackState(() => {
-            /* state handled below */
+          await onNativePlaybackState((state) => {
+            if (!mountedRef.current || playbackIdRef.current !== playId) return;
+            if (state === "paused" || state === "playing") {
+              setIsPaused(state === "paused");
+              setIsPlaying(state === "playing");
+            }
           })
         );
         nativeUnsub.push(
@@ -1283,19 +1313,16 @@ ref: React.ForwardedRef<ReaderTTSHandle>
             if (!acceptUtterance((e as { utteranceId?: number }).utteranceId)) return;
             // The plugin's index is relative to the slice we handed it.
             const absolute = index + e.index;
-            if (absolute !== chunkIndex) {
+            if (absolute !== canonicalRef.current.chunkIndex) {
               commitChunk(absolute);
               onChunkStart?.(absolute, playlistRef.current[absolute]?.text ?? e.sentence);
               onChunkChangeRef.current?.(
                 absolute,
                 speechIndexRef.current.getScrollPercent(absolute)
               );
-              // Sherpa engine path (no word events): the sentence anchor is
-              // the best safe fallback — the first word of the chunk,
-              // explicitly marked approximate.
-              commitWord(0, null);
-              setActiveTimingApproximate(true);
             }
+            commitWord(0, null);
+            setActiveTimingApproximate(true);
           })
         );
         // Fallback-engine word events (onRangeStart): exact active-word
@@ -1306,7 +1333,7 @@ ref: React.ForwardedRef<ReaderTTSHandle>
             if (!acceptUtterance((e as { utteranceId?: number }).utteranceId)) return;
             const absolute = index + e.sentenceIndex;
             const text = playlistRef.current[absolute]?.text;
-            if (!text) return;
+            if (!text || isPausedRef.current) return;
             commitChunk(absolute);
             commitWord(charIndexToWordIndex(text, e.charIndex), null);
             setActiveTimingApproximate(false);
@@ -1541,8 +1568,11 @@ ref: React.ForwardedRef<ReaderTTSHandle>
   }, [chunks.length, ttsEnabled, preBufferChunks]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      stopWordTracking();
+      nativeUnsubRef.current.splice(0).forEach((unsubscribe) => unsubscribe());
       cancelPendingGenerationRef.current();
       playbackIdRef.current++;
       if (audioRef.current) {
@@ -1571,7 +1601,6 @@ ref: React.ForwardedRef<ReaderTTSHandle>
         nativePause().catch(() => {});
       } else {
         cancelPendingGenerationRef.current();
-        playbackIdRef.current++;
         audioRef.current?.pause();
       }
       setIsPaused(true);
@@ -1996,16 +2025,15 @@ ref: React.ForwardedRef<ReaderTTSHandle>
 
   return (
     <>
-      {(isPlaying || isPaused) && highlightEnabled && currentChunk && (highlightContainerRef?.current || iframeWindow) && (
+      {(isPlaying || isPaused) && highlightEnabled && currentChunk && (highlightContainer || sectionContainers) && (
         <WordHighlightLayer
           enabled={highlightEnabled}
           chunk={playlist[chunkIndex] ?? null}
           chunkText={currentChunk}
           wordOffset={wordOffset}
           timingApproximate={activeTimingApproximate}
-          containerRef={highlightContainerRef}
+          container={highlightContainer}
           useChunkLevel={chunkLevelHighlight}
-          iframeWindow={iframeWindow}
           sectionContainers={sectionContainers}
         />
       )}
@@ -2075,11 +2103,9 @@ ref: React.ForwardedRef<ReaderTTSHandle>
             {speedSelect}
           </div>
 
-          {inPlayback && (
+          {inPlayback && (highlightContainer || sectionContainers) && (
             <button
-              onClick={() => {
-                onHighlightToggle?.();
-              }}
+              onClick={() => updateSettings({ tts: { ...tts, highlightSpokenWord: !highlightEnabled } })}
               className={cn(
                 "md-state rounded-full border p-1.5",
                 highlightEnabled

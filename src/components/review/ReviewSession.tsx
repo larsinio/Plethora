@@ -42,6 +42,7 @@ import { BreakReminderModal, useBreakReminder } from "./BreakReminderModal";
 import { ZenReviewMode } from "./ZenReviewMode";
 import { FSRSInspector, useFSRSInspector } from "./FSRSInspector";
 import { useToast } from "../common/Toast";
+import { eventMatchesCombo, getShortcutCombo } from "../common/KeyboardShortcuts";
 import { bulkDeleteItems, bulkSuspendItems } from "../../api/queue";
 import { cardMutationCoordinator } from "../../api/learningItemMutationCoordinator";
 import { invokeCommand, openFilePicker } from "../../lib/tauri";
@@ -223,6 +224,8 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
   // tappable grid + keyboard 0-5.
   const isTouch = useIsTouchRating();
 
+  const guidedReview = useReviewStore(state => state.guidedBatch != null);
+
   // FSRS explanation modal for first-time reviewers
   const { shouldShow: showFSRSExplanation, markShown: markFSRSShown } = useFSRSExplanation();
 
@@ -270,7 +273,7 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
     sessionMinutes: breakSessionMinutes,
     dismissReminder: dismissBreakReminder,
     continueAfterReminder: continueAfterBreakReminder,
-  } = useBreakReminder(sessionStartTime, 30);
+  } = useBreakReminder(guidedReview ? 0 : sessionStartTime, 30);
 
   // Feedback state
   const [feedback, setFeedback] = useState<{
@@ -413,6 +416,13 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
   };
 
   const handleEditorSave = (updated: EditableCard) => {
+    // Suspending from the in-review editor removes the card from the active
+    // session and advances immediately, matching Ctrl/Cmd+S and Delete.
+    if (updated.is_suspended) {
+      setIsEditorOpen(false);
+      removeItemFromSession(updated.id);
+      return;
+    }
     // The editor works in the learning-items card shape; the session store
     // keeps the review shape (they only differ in item_type casing).
     patchCurrentCard(updated as unknown as ReviewSessionItem);
@@ -451,7 +461,7 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
     try {
       await bulkSuspendItems([currentCard.id]);
       toast.success(t("reviewSession.cardSuspended"));
-      await loadQueue();
+      removeItemFromSession(currentCard.id);
     } catch (error) {
       toast.error(t("reviewSession.suspendFailed"), error instanceof Error ? error.message : t("reviewSession.unknownError"));
     }
@@ -621,12 +631,11 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
         return;
       }
 
-      // V: view the source passage the current card came from. Disabled while
-      // an arena grade is pending (that chooser owns the keyboard) and on cards
-      // with no source to open; degraded outcomes are announced, never silently
-      // ignored.
+      // V (or customized review.viewSource): view the source passage the current card came from.
+      const viewSourceCombo = getShortcutCombo("review.viewSource");
       if (
-        lowerKey === "v" &&
+        viewSourceCombo &&
+        eventMatchesCombo(e, viewSourceCombo) &&
         currentCard &&
         !pendingArenaReview &&
         hasReachableCardSource(currentCard)
@@ -638,6 +647,20 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
           const key = sourceOutcomeKey(resolution);
           if (key) toast.info(t(key));
         });
+        return;
+      }
+
+      // S (or customized review.skip): skip current card to next card in queue.
+      const skipCombo = getShortcutCombo("review.skip");
+      if (
+        skipCombo &&
+        eventMatchesCombo(e, skipCombo) &&
+        currentCard &&
+        !isSubmitting &&
+        !pendingArenaReview
+      ) {
+        e.preventDefault();
+        goToIndex(currentIndex + 1);
         return;
       }
 
@@ -712,10 +735,14 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
             handleRating(gradeToRating(grade), grade);
           }
         } else {
-          if (e.key === "1") handleRating(1 as ReviewRating);
-          if (e.key === "2") handleRating(2 as ReviewRating);
-          if (e.key === "3") handleRating(3 as ReviewRating);
-          if (e.key === "4") handleRating(4 as ReviewRating);
+          const againCombo = getShortcutCombo("review.again");
+          const hardCombo = getShortcutCombo("review.hard");
+          const goodCombo = getShortcutCombo("review.good");
+          const easyCombo = getShortcutCombo("review.easy");
+          if (againCombo && eventMatchesCombo(e, againCombo)) handleRating(1 as ReviewRating);
+          else if (hardCombo && eventMatchesCombo(e, hardCombo)) handleRating(2 as ReviewRating);
+          else if (goodCombo && eventMatchesCombo(e, goodCombo)) handleRating(3 as ReviewRating);
+          else if (easyCombo && eventMatchesCombo(e, easyCombo)) handleRating(4 as ReviewRating);
         }
       }
     };
@@ -1041,7 +1068,7 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
 
       <div className={`${pendingArenaReview ? "hidden" : "grid"} grid-cols-1 md:grid-cols-[1fr_320px] gap-4 md:gap-6 md:flex-1 md:min-h-0`}>
         <div className="flex flex-col gap-4 md:gap-6 md:min-h-0">
-          <div className="hidden md:flex bg-card border border-border rounded-lg p-4 flex-wrap gap-4 text-sm text-muted-foreground">
+          {!guidedReview && <div className="hidden md:flex bg-card border border-border rounded-lg p-4 flex-wrap gap-4 text-sm text-muted-foreground">
             <div>
               {t("review.timeRemaining")}: <span className="text-foreground font-semibold">{minMinutes}-{maxMinutes} min</span>
             </div>
@@ -1054,7 +1081,7 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
             <div>
               {t("review.sessionGoal")}: <span className="text-foreground font-semibold">{t("review.retentionMaintenance")}</span>
             </div>
-          </div>
+          </div>}
 
           {/* Progress */}
           <ReviewProgress
@@ -1062,7 +1089,7 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
             totalCards={queue.length}
             reviewsCompleted={reviewsCompleted}
             correctCount={correctCount}
-            estimatedTimeRemaining={getEstimatedTimeRemaining()}
+            estimatedTimeRemaining={guidedReview ? undefined : getEstimatedTimeRemaining()}
             streak={streak}
           />
 
@@ -1180,9 +1207,9 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
             card={currentCard}
             previewIntervals={previewIntervals}
           />
-          <div className="hidden md:block bg-card border border-border rounded-lg p-4 text-xs text-muted-foreground">
+          {!guidedReview && <div className="hidden md:block bg-card border border-border rounded-lg p-4 text-xs text-muted-foreground">
             {t("review.cutoffGuarantee", { count: safeStopCount })}
-          </div>
+          </div>}
         </div>
       </div>
 
@@ -1212,7 +1239,7 @@ export function ReviewSession({ onExit }: ReviewSessionProps) {
 
       {/* FSRS Explanation Modal for first-time reviewers */}
       <FSRSExplanationModal
-        isOpen={showFSRSExplanation && !isLoading && queue.length > 0}
+        isOpen={!guidedReview && showFSRSExplanation && !isLoading && queue.length > 0}
         onClose={markFSRSShown}
       />
 

@@ -560,7 +560,8 @@ export class GlobalAudioController {
 
   seekTo = (seconds: number): Promise<void> => this.enqueue(async () => {
     if (!this.item || !this.snapshot || !this.ready) return;
-    const target = locateAudioPosition(this.item.parts, seconds);
+    const clamped = this.clampPositionPastAdIntervals(seconds);
+    const target = locateAudioPosition(this.item.parts, clamped);
     if (!target || !this.snapshot.capabilities.canSeekAbsolute) throw new Error("Absolute seek unavailable");
     await this.seekPart(target.partIndex, target.timeInPart);
   });
@@ -663,6 +664,9 @@ export class GlobalAudioController {
       .map(interval => ({ id: String(interval.id), category: String(interval.category ?? "sponsor"), startSec: Math.max(0, interval.startSec), endSec: Math.max(0, interval.endSec) }))
       .sort((left, right) => left.startSec - right.startSec);
     this.skippedPolicy.clear();
+    if (this.snapshot?.playIntent && this.ready && this.engine) {
+      this.enforcePolicyInterval(this.engine.sample());
+    }
   };
 
   clampPositionPastAdIntervals = (globalPosition: number): number => {

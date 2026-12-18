@@ -3,24 +3,46 @@ import type { VideoViewerContext } from "../../lib/ai/assistant/scopes";
 /**
  * Wrapper component that adds Assistant panel to DocumentViewer
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref, type ComponentProps } from "react";
+import { ArrowLeft } from "@phosphor-icons/react";
 import { DocumentViewer as BaseDocumentViewer } from "./DocumentViewer";
-import { AssistantPanel, type AssistantContext, type AssistantPosition, READER_MIN_WIDTH } from "../assistant/AssistantPanel";
+import { AssistantPanel, type AssistantContext, type AssistantPosition, ASSISTANT_MIN_WIDTH, READER_MIN_WIDTH } from "../assistant/AssistantPanel";
 import { PwaAssistantButton } from "../assistant/PwaAssistantButton";
-import { useDocumentStore, useSettingsStore } from "../../stores";
+import { useDocumentStore, useSettingsStore, useTabsStore } from "../../stores";
 import { MobileDocumentWrapper } from "../mobile/MobileDocumentWrapper";
 import * as documentsApi from "../../api/documents";
 import { trimToTokenWindow } from "../../utils/tokenizer";
-import { useFormFactor } from "../../hooks/useFormFactor";
+import { usePresentation } from "../../contexts/PresentationContext";
 import { useReadingSessionTracker } from "../../hooks/useReadingSessionTracker";
 import { isPWA } from "../../lib/pwa";
 import { useIsActiveTab } from "../common/Tabs";
+import { useTabId } from "../common/Tabs/TabContent";
+import { createRetryableLazy } from "../../utils/retryableLazy";
+import { registerOverlayDismissal } from "../../lib/overlayStack";
+import { moveStudyPassage, useStudyTrail } from "../../lib/study-plans/reading/trailController";
+import type { ExactSearchHitLocation } from "../../types/searchHit";
+import type { DocumentPresentationMode, StudyWorkspaceLayout } from "../../types/studyMode";
+import type { StudyAssistantContextSummary } from "../../lib/study-plans/studyMode/studyAssistantContext";
+import {
+  clampSourceSplitPercent,
+  readRememberedPresentationMode,
+  readSourceSplitPercent,
+  toggleStudyWorkspaceLayout,
+  writeRememberedPresentationMode,
+  writeSourceSplitPercent,
+} from "./study-mode/studyWorkspaceState";
+
+const StudyModeWorkspace = createRetryableLazy("StudyModeWorkspace", () =>
+  import("./StudyModeWorkspace").then((m) => ({ default: m.StudyModeWorkspace })),
+);
 import {
   getAssistantContextErrorMessage,
   resolveGenericAssistantContext,
-  resolvePdfAssistantContext,
+  resolvePdfContextForPrompt,
+  type ResolveAssistantPromptOptions,
   resolveTwitterThreadAssistantContext,
   type ResolvedAssistantContext,
+  type PdfTextWindow,
 } from "../../utils/assistantContext";
 import type { DocumentInitialJump, ExtractSourceContext } from "../../types/extractNavigation";
 import type { SectionNode } from "../../utils/sectionIndex";
@@ -48,6 +70,11 @@ interface DocumentViewerWithAssistantProps {
   initialViewMode?: "document" | "extracts" | "cards";
   highlightQuery?: string;
   initialJump?: DocumentInitialJump;
+  readingStopSession?: ComponentProps<typeof BaseDocumentViewer>["readingStopSession"];
+  onReadingControlsDock?: ComponentProps<typeof BaseDocumentViewer>["onReadingControlsDock"];
+  onReadableHtml?: ComponentProps<typeof BaseDocumentViewer>["onReadableHtml"];
+  onReadableSource?: ComponentProps<typeof BaseDocumentViewer>["onReadableSource"];
+  onLoadFailure?: ComponentProps<typeof BaseDocumentViewer>["onLoadFailure"];
   autoPlay?: boolean;
   focusedExtractId?: string;
   focusedVideoExtractId?: string;
@@ -57,13 +84,15 @@ interface DocumentViewerWithAssistantProps {
   // survives the wrapper.
   openedFrom?: string;
   hideRatingOrbs?: boolean;
+  guidedPresentationMode?: DocumentPresentationMode;
   /** Render the document in the Audio Edition player (AudiobooksTab Listen). */
   listenToEdition?: boolean;
   /** When true, the viewer is embedded inside another surface (e.g. Queue Scroll). */
   embedded?: boolean;
+  clearSelectionRef?: Ref<() => void>;
   onSelectionChange?: (selection: string) => void;
   onScrollPositionChange?: (state: { pageNumber?: number; scrollPercent?: number }) => void;
-  onPdfContextTextChange?: (text: string) => void;
+  onPdfContextTextChange?: (text: string, window?: PdfTextWindow) => void;
   onPdfOcrContextTextChange?: (text: string | null) => void;
   contextPageWindow?: number;
   onExtractCreated?: (extract: import("../../api/extracts").Extract, sourceContext?: ExtractSourceContext) => void;
@@ -108,14 +137,21 @@ export function DocumentViewer({
   initialViewMode,
   highlightQuery,
   initialJump,
+  readingStopSession,
+  onReadingControlsDock,
+  onReadableHtml,
+  onReadableSource,
+  onLoadFailure,
   autoPlay,
   focusedExtractId,
   focusedVideoExtractId,
   extractSourceContext,
   openedFrom,
   hideRatingOrbs,
+  guidedPresentationMode,
   listenToEdition,
   embedded,
+  clearSelectionRef,
   onSelectionChange: onSelectionChangeProp,
   onScrollPositionChange: onScrollPositionChangeProp,
   onPdfContextTextChange: onPdfContextTextChangeProp,
@@ -132,6 +168,8 @@ export function DocumentViewer({
   captureCardPreview,
 }: DocumentViewerWithAssistantProps) {
   const isActiveTab = useIsActiveTab();
+  const tabId = useTabId();
+  const addTab = useTabsStore((state) => state.addTab);
 
   // Reading in the Reader now counts. Opening the document starts a session,
   // active reading feeds it, and navigating away ends it — so a document read
@@ -139,6 +177,13 @@ export function DocumentViewer({
   useReadingSessionTracker({ documentId, isActive: isActiveTab });
 
   const [selection, setSelection] = useState("");
+  const readerClearSelectionRef = useRef<() => void>(null);
+  const clearSelection = useCallback(() => {
+    readerClearSelectionRef.current?.();
+    setSelection("");
+  }, []);
+  useImperativeHandle(clearSelectionRef, () => clearSelection, [clearSelection]);
+
   const handleSelectionChange = useCallback((value: string) => {
     setSelection(value);
     onSelectionChangeProp?.(value);
@@ -180,13 +225,249 @@ export function DocumentViewer({
     return saved === "left" ? "left" : "right";
   });
   const mobileAssistant = useMobileAssistantController();
-  const formFactor = useFormFactor();
-  // Only hide assistant on phones, not on tablets or small screens.
-  const isMobile = Boolean(mobileAssistant) || formFactor === "phone";
+  const { mode, viewportWidth } = usePresentation();
+  // A narrow desktop window also needs the unsplit reader, even without touch.
+  const isMobile = Boolean(mobileAssistant) || mode === "phone" ||
+    viewportWidth < READER_MIN_WIDTH + ASSISTANT_MIN_WIDTH;
   const documents = useDocumentStore((state) => state.documents);
   const currentDoc = documents.find((doc) => doc.id === documentId) ?? currentDocument ?? null;
+  const rememberModePerSource = Boolean(settings.studyMode?.rememberModePerSource);
+
+  // Authoritative per-document Read vs. Study presentation mode & layout coordinator
+  const [presentationMode, setPresentationMode] = useState<DocumentPresentationMode>(() =>
+    embedded ? "read" : guidedPresentationMode ?? readRememberedPresentationMode(documentId, rememberModePerSource),
+  );
+  const [studyLayout, setStudyLayout] = useState<StudyWorkspaceLayout>("focused");
+  const [studySelectionSeed, setStudySelectionSeed] = useState<string | null>(null);
+  const [studyJumpRequest, setStudyJumpRequest] = useState<{
+    id: number;
+    quote?: string;
+    locator?: ExactSearchHitLocation;
+  } | null>(null);
+  const [studyAssistantSummary, setStudyAssistantSummary] =
+    useState<StudyAssistantContextSummary | null>(null);
+  const [sourceSplitPercent, setSourceSplitPercent] = useState<number>(() => readSourceSplitPercent());
+  const promoteFlashcardRef = useRef<((prompt: string, explanation: string) => void) | null>(null);
+  const readerSurfaceHostRef = useRef<HTMLDivElement | null>(null);
+  const workspaceHostRef = useRef<HTMLDivElement | null>(null);
+
+  // Reset presentation mode cleanly when switching to a different document
+  useEffect(() => {
+    setPresentationMode(
+      embedded ? "read" : guidedPresentationMode ?? readRememberedPresentationMode(documentId, rememberModePerSource),
+    );
+    setStudyLayout("focused");
+    setStudySelectionSeed(null);
+    setStudyAssistantSummary(null);
+  }, [documentId, embedded, guidedPresentationMode, rememberModePerSource]);
+
+  const handleEnterStudyMode = useCallback(
+    (options?: { selectionText?: string | null }) => {
+      if (embedded) return;
+      if (options?.selectionText?.trim()) {
+        setStudySelectionSeed(options.selectionText.trim());
+      } else if (selectionRef.current?.trim()) {
+        setStudySelectionSeed(selectionRef.current.trim());
+      }
+      setPresentationMode("study");
+      setStudyLayout("focused");
+      writeRememberedPresentationMode(documentId, "study", rememberModePerSource);
+    },
+    [documentId, embedded, rememberModePerSource],
+  );
+
+  const handleExitStudyMode = useCallback(() => {
+    setPresentationMode("read");
+    setStudyLayout("focused");
+    writeRememberedPresentationMode(documentId, "read", rememberModePerSource);
+  }, [documentId, rememberModePerSource]);
+
+  const handleToggleStudySource = useCallback(() => {
+    setStudyLayout((prev) => toggleStudyWorkspaceLayout(prev, "with-source"));
+  }, []);
+
+  const handleToggleStudyAssistant = useCallback(() => {
+    setStudyLayout((prev) => toggleStudyWorkspaceLayout(prev, "with-assistant"));
+  }, []);
+
+  const handleStudyJumpToSource = useCallback(
+    (quote?: string, locator?: ExactSearchHitLocation) => {
+      setStudyLayout("with-source");
+      setStudyJumpRequest((prev) => ({
+        id: (prev?.id ?? 0) + 1,
+        quote,
+        locator,
+      }));
+    },
+    [],
+  );
+
+  const handleOpenAiSettings = useCallback(() => {
+    addTab({
+      title: "Settings",
+      icon: "settings",
+      type: "settings",
+      content: null as unknown as React.ComponentType,
+      closable: true,
+    });
+  }, [addTab]);
+
+  const handleRegisterPromoteFlashcard = useCallback(
+    (handler: ((prompt: string, explanation: string) => void) | null) => {
+      promoteFlashcardRef.current = handler;
+    },
+    [],
+  );
+
+  // Mark hidden reader container inert while focused/with-assistant Study Mode owns the workspace
+  const isReaderSuspendedByStudy =
+    !embedded && presentationMode === "study" && studyLayout !== "with-source";
+  useEffect(() => {
+    const el = readerSurfaceHostRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (el) {
+      el.inert = isReaderSuspendedByStudy;
+    }
+  }, [isReaderSuspendedByStudy]);
+
+  // Register transient Study Mode companion view on mobile with overlayStack for native Back
+  useEffect(() => {
+    if (embedded || presentationMode !== "study" || studyLayout === "focused") return;
+    return registerOverlayDismissal(() => {
+      setStudyLayout("focused");
+      return true;
+    });
+  }, [embedded, presentationMode, studyLayout]);
+
+  const startSourceSplitResize = useCallback(
+    (startX: number) => {
+      const container = workspaceHostRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const startPercent = sourceSplitPercent;
+      const onMove = (ev: MouseEvent) => {
+        const deltaPct = ((ev.clientX - startX) / rect.width) * 100;
+        setSourceSplitPercent(clampSourceSplitPercent(startPercent + deltaPct));
+      };
+      const onUp = (ev: MouseEvent) => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        const deltaPct = ((ev.clientX - startX) / rect.width) * 100;
+        writeSourceSplitPercent(clampSourceSplitPercent(startPercent + deltaPct));
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [sourceSplitPercent],
+  );
+
+  // Study Trail / Study Plan integration
+  const studyTrailState = useStudyTrail((state) =>
+    tabId && state.tabId === tabId ? state : null,
+  );
+  const activeStudyPlanContext = useMemo(() => {
+    const active = studyTrailState?.active;
+    const req = studyTrailState?.request;
+    if (!active || !req) return undefined;
+    const topic = active.topics.find((n) => n.nodeId === req.assignment.topicId);
+    return {
+      planId: active.detail.plan.id,
+      versionId: active.detail.version.id,
+      topicId: req.assignment.topicId,
+      segmentId: req.assignment.id,
+      topicTitle: topic?.title,
+    };
+  }, [studyTrailState?.active, studyTrailState?.request]);
+
+  const activeStudyTrailNav = useMemo(() => {
+    const active = studyTrailState?.active;
+    const req = studyTrailState?.request;
+    if (!active || !req) return null;
+    const idx = active.assignments.findIndex((a) => a.id === req.assignment.id);
+    if (idx < 0) return null;
+    return {
+      stepLabel: `Passage ${idx + 1}/${active.assignments.length}`,
+      canPrev: idx > 0,
+      canNext: idx + 1 < active.assignments.length,
+      onPrev: () => void moveStudyPassage(-1),
+      onNext: () => void moveStudyPassage(1),
+    };
+  }, [studyTrailState?.active, studyTrailState?.request]);
+
+  // Live canonical locator for Study Mode
+  const studyCurrentLocator = useMemo<ExactSearchHitLocation | null>(() => {
+    const docType = (currentDoc?.fileType || "text").toLowerCase();
+    if (docType === "pdf") {
+      return { kind: "pdf", pageNumber: Math.max(1, scrollState.pageNumber ?? currentDoc?.currentPage ?? 1) };
+    }
+    if (docType === "epub" && currentDoc?.currentCfi) {
+      return { kind: "epub", cfi: currentDoc.currentCfi };
+    }
+    if (docType === "youtube" || docType === "video" || docType === "audio") {
+      return {
+        kind: docType === "youtube" ? "youtube" : docType === "audio" ? "audio" : "video",
+        timeSeconds: Math.max(0, Math.floor(videoContext?.currentTime ?? 0)),
+      };
+    }
+    return {
+      kind: docType === "html" ? "html" : docType === "markdown" ? "markdown" : "text",
+      scrollPercent: scrollState.scrollPercent ?? currentDoc?.currentScrollPercent ?? 0,
+    };
+  }, [
+    currentDoc?.currentCfi,
+    currentDoc?.currentPage,
+    currentDoc?.currentScrollPercent,
+    currentDoc?.fileType,
+    scrollState.pageNumber,
+    scrollState.scrollPercent,
+    videoContext?.currentTime,
+  ]);
+
+  const outlineEntry = useDocumentOutlineStore((state) => state.outlineByDocId.get(documentId));
+  const sharedMediaSections = useDocumentOutlineStore((state) =>
+    state.mediaSectionsByDocId.get(documentId),
+  );
+  const studySections = useMemo<SectionNode[]>(() => {
+    if (mediaSections.length > 0) return mediaSections;
+    if (sharedMediaSections && sharedMediaSections.length > 0) return sharedMediaSections;
+    if (outlineEntry?.pdfOutline && outlineEntry.pdfOutline.length > 0) {
+      return outlineEntry.pdfOutline.map((item, idx) => ({
+        id: `pdf-outline-${idx}`,
+        title: item.title,
+        level: 1,
+        breadcrumb: [item.title],
+        page: item.pageNumber,
+        preview: item.title,
+        content: "",
+        children: [],
+        parentId: null,
+        source: "pdf-outline",
+        documentId,
+      }));
+    }
+    if (outlineEntry?.epubToc && outlineEntry.epubToc.length > 0) {
+      return outlineEntry.epubToc.map((item, idx) => {
+        const title = item.label || item.title || `Chapter ${idx + 1}`;
+        return {
+          id: `epub-toc-${idx}`,
+          title,
+          level: 1,
+          breadcrumb: [title],
+          href: item.href,
+          preview: title,
+          content: "",
+          children: [],
+          parentId: null,
+          source: "epub-toc",
+          documentId,
+        };
+      });
+    }
+    return [];
+  }, [documentId, mediaSections, outlineEntry, sharedMediaSections]);
   const selectionRef = useRef(selection);
   const pdfContextTextRef = useRef(pdfContextText);
+  const pdfTextWindowRef = useRef<PdfTextWindow | undefined>(undefined);
   const pdfOcrContextTextRef = useRef(pdfOcrContextText);
   const videoContextRef = useRef(videoContext);
   const scrollStateRef = useRef(scrollState);
@@ -416,7 +697,7 @@ export function DocumentViewer({
     };
   }, [currentDoc?.content, currentDoc?.fileType, documentContent, selection, contextWindowTokens, aiModel, pdfContextText, videoContext?.videoId, videoContext?.transcript, videoContext?.transcriptStatus, debouncedScrollPercent]);
 
-  const resolveContextForPrompt = useCallback(async (_prompt: string): Promise<ResolvedAssistantContext> => {
+  const resolveContextForPrompt = useCallback(async (prompt: string, options?: ResolveAssistantPromptOptions): Promise<ResolvedAssistantContext> => {
     const maxTokens = contextWindowTokens && contextWindowTokens > 0 ? contextWindowTokens : 2000;
     const activeDoc = currentDocRef.current;
     const activeSelection = selectionRef.current;
@@ -453,9 +734,10 @@ export function DocumentViewer({
 
     if (activeDoc?.fileType === "pdf") {
       const preferOcr = settings.documents.ocr.autoOCR || settings.documents.ocr.autoExtractOnLoad;
-      const resolution = await resolvePdfAssistantContext({
+      return resolvePdfContextForPrompt(prompt, {
         document: activeDoc,
         liveWindowText: pdfContextTextRef.current,
+        liveWindow: pdfTextWindowRef.current,
         storedDocumentText: activeDoc.content ?? documentContentRef.current,
         ocrText: pdfOcrContextTextRef.current,
         selection: activeSelection,
@@ -468,26 +750,7 @@ export function DocumentViewer({
               return result.content;
             }
           : undefined,
-      });
-
-      if (resolution.status !== "ready" || !resolution.content) {
-        return resolution;
-      }
-
-      try {
-        const trimmed = await trimToTokenWindow(resolution.content, maxTokens, aiModel, activeSelection);
-        return {
-          ...resolution,
-          content: trimmed,
-          coverage: trimmed === resolution.content ? "full" : "window",
-        };
-      } catch {
-        return {
-          ...resolution,
-          content: resolution.content.slice(0, maxTokens * 4),
-          coverage: "window",
-        };
-      }
+      }, maxTokens, aiModel, options);
     }
 
     return {
@@ -502,18 +765,23 @@ export function DocumentViewer({
 
   const assistantContext = useMemo<AssistantContext>(() => {
     const maxTokens = contextWindowTokens && contextWindowTokens > 0 ? contextWindowTokens : 2000;
+    const effectiveAssistantContent =
+      presentationMode === "study" && studyAssistantSummary
+        ? studyAssistantSummary.contextText
+        : assistantContent;
 
     const base = {
       documentId,
       selection: selection || undefined,
-      content: assistantContent,
+      content: effectiveAssistantContent,
       contextWindowTokens: maxTokens,
-      status: assistantStatus,
-      statusMessage: assistantStatusMessage,
-      source: assistantSource,
+      status: presentationMode === "study" && studyAssistantSummary ? ("ready" as const) : assistantStatus,
+      statusMessage: presentationMode === "study" && studyAssistantSummary ? undefined : assistantStatusMessage,
+      source: presentationMode === "study" && studyAssistantSummary ? "study-mode-scope" : assistantSource,
       coverage: assistantCoverageRef.current,
       sections: mediaSections.length > 0 ? mediaSections : undefined,
       resolveForPrompt: resolveContextForPrompt,
+      getPdfPageSource: () => pdfTextWindowRef.current?.source,
     };
 
     if (videoContext?.videoId) {
@@ -551,9 +819,11 @@ export function DocumentViewer({
     currentDoc?.title,
     documentId,
     mediaSections,
+    presentationMode,
     resolveContextForPrompt,
     scrollState,
     selection,
+    studyAssistantSummary,
     videoContext,
   ]);
 
@@ -574,6 +844,7 @@ export function DocumentViewer({
   const assistantPanel = (
     <AssistantPanel
       context={assistantContext}
+      onClearSelection={clearSelection}
       className="flex-shrink-0"
       position={assistantPosition}
       onPositionChange={handlePositionChange}
@@ -586,7 +857,7 @@ export function DocumentViewer({
   const readerContent = (
     <div
       className="relative flex-1 h-full min-h-0 overflow-hidden"
-      style={{ minWidth: READER_MIN_WIDTH }}
+      style={{ minWidth: `min(100%, ${READER_MIN_WIDTH}px)` }}
     >
       {effectiveLanguageModeEnabled && languageSuggestionsEnabled && detectionEvidence && (
         <div className="pointer-events-none absolute left-3 right-3 top-3 z-20">
@@ -609,6 +880,7 @@ export function DocumentViewer({
       <BaseDocumentViewer
         documentId={documentId}
         embedded={embedded}
+        clearSelectionRef={readerClearSelectionRef}
         onSelectionChange={handleSelectionChange}
         onScrollPositionChange={(state) => {
           setScrollState(state);
@@ -617,14 +889,20 @@ export function DocumentViewer({
         initialViewMode={initialViewMode}
         highlightQuery={highlightQuery}
         initialJump={initialJump}
+        readingStopSession={readingStopSession}
+        onReadingControlsDock={onReadingControlsDock}
+        onReadableHtml={onReadableHtml}
+        onReadableSource={onReadableSource}
+        onLoadFailure={onLoadFailure}
         autoPlay={autoPlay}
         listenToEdition={listenToEdition}
         focusedExtractId={focusedExtractId}
         focusedVideoExtractId={focusedVideoExtractId}
         extractSourceContext={extractSourceContext}
-        onPdfContextTextChange={(text) => {
+        onPdfContextTextChange={(text, window) => {
+          if (window) pdfTextWindowRef.current = window;
           setPdfContextText(text);
-          onPdfContextTextChangeProp?.(text);
+          onPdfContextTextChangeProp?.(text, window);
         }}
         onPdfOcrContextTextChange={(text) => {
           setPdfOcrContextText(text);
@@ -645,6 +923,11 @@ export function DocumentViewer({
         hideRatingOrbs={hideRatingOrbs}
         captureReader={captureReader}
         captureCardPreview={captureCardPreview}
+        presentationMode={embedded ? "read" : presentationMode}
+        onEnterStudyMode={embedded ? undefined : handleEnterStudyMode}
+        onExitStudyMode={embedded ? undefined : handleExitStudyMode}
+        onRegisterPromoteFlashcard={embedded ? undefined : handleRegisterPromoteFlashcard}
+        studyJumpRequest={studyJumpRequest}
         />
       {languageLearningEnabled && (
         <>
@@ -691,8 +974,129 @@ export function DocumentViewer({
     return documentViewer;
   }
 
+  const studyWorkspaceNode =
+    presentationMode === "study" && currentDoc ? (
+      <div className="flex-1 min-w-0 h-full overflow-hidden">
+        <Suspense
+          fallback={
+            <div className="flex h-full items-center justify-center p-6 text-xs text-muted-foreground">
+              Loading Study Mode...
+            </div>
+          }
+        >
+          <StudyModeWorkspace
+            documentId={currentDoc.id}
+            documentTitle={currentDoc.title}
+            docType={currentDoc.fileType || "text"}
+            sourceRevision={currentDoc.contentHash ?? currentDoc.dateModified ?? ""}
+            passageText={currentDoc.content ?? documentContent ?? ""}
+            liveContextText={
+              pdfContextText ?? pdfOcrContextText ?? videoContext?.transcript ?? assistantContent ?? null
+            }
+            sections={studySections}
+            pdfPageNumber={scrollState.pageNumber ?? currentDoc.currentPage ?? null}
+            pdfTotalPages={currentDoc.totalPages ?? null}
+            mediaCurrentTimeSeconds={videoContext?.currentTime ?? null}
+            studyPlanContext={activeStudyPlanContext}
+            studyTrailNav={activeStudyTrailNav}
+            initialSelection={studySelectionSeed}
+            currentLocator={studyCurrentLocator}
+            isMobile={isMobile}
+            workspaceLayout={studyLayout}
+            onToggleSource={handleToggleStudySource}
+            onToggleAssistant={handleToggleStudyAssistant}
+            onOpenAiSettings={handleOpenAiSettings}
+            onStudyAssistantContextChange={setStudyAssistantSummary}
+            onJumpToSource={handleStudyJumpToSource}
+            onExitStudyMode={handleExitStudyMode}
+            onPromoteFlashcard={(prompt, explanation) => {
+              promoteFlashcardRef.current?.(prompt, explanation);
+            }}
+          />
+        </Suspense>
+      </div>
+    ) : null;
+
+  // Dedicated Study Mode workspace presentation (mutually exclusive from Read Mode)
+  if (presentationMode === "study") {
+    const showCanonicalReader = studyLayout === "with-source";
+    const showAssistantInStudy = studyLayout === "with-assistant";
+
+    return (
+      <div
+        ref={workspaceHostRef}
+        className="flex h-full min-h-0 w-full overflow-hidden bg-background"
+        data-document-presentation-mode="study"
+        data-study-workspace-layout={studyLayout}
+      >
+        {/* Single canonical reader instance: hidden + inert unless Source Comparison is active */}
+        <div
+          ref={readerSurfaceHostRef}
+          aria-hidden={!showCanonicalReader}
+          data-testid="study-canonical-reader-host"
+          className={
+            showCanonicalReader
+              ? isMobile
+                ? "flex flex-col flex-1 min-w-0 h-full overflow-hidden"
+                : "flex flex-col shrink-0 h-full overflow-hidden border-r border-border"
+              : "hidden"
+          }
+          style={
+            showCanonicalReader && !isMobile
+              ? { width: `${sourceSplitPercent}%`, minWidth: READER_MIN_WIDTH }
+              : undefined
+          }
+        >
+          {showCanonicalReader && isMobile && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border bg-card shrink-0">
+              <button
+                type="button"
+                onClick={() => setStudyLayout("focused")}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-border bg-background hover:bg-muted"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Back to Study Mode</span>
+              </button>
+              <span className="text-xs text-muted-foreground truncate">{currentDoc?.title}</span>
+            </div>
+          )}
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {isMobile ? (
+              <MobileDocumentWrapper
+                documentId={documentId}
+                documentTitle={currentDoc?.title ?? ""}
+                className="flex-1 min-w-0 min-h-0 overflow-hidden"
+              >
+                {documentViewer}
+              </MobileDocumentWrapper>
+            ) : (
+              documentViewer
+            )}
+          </div>
+        </div>
+
+        {/* Desktop resizable divider between Canonical Source and Study Workspace */}
+        {showCanonicalReader && !isMobile && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize source comparison pane"
+            onMouseDown={(e) => startSourceSplitResize(e.clientX)}
+            className="w-1.5 cursor-col-resize bg-border/60 hover:bg-primary/50 transition-colors shrink-0"
+          />
+        )}
+
+        {/* Active Study Mode Workspace (hidden on mobile only while full-screen source comparison is active) */}
+        {(!isMobile || !showCanonicalReader) && studyWorkspaceNode}
+
+        {/* Existing Assistant Panel (replaces source pane; never a 3rd column) */}
+        {!isMobile && showAssistantInStudy && assistantPanel}
+      </div>
+    );
+  }
+
   return (
-    <div className="flex h-full min-h-0 overflow-hidden">
+    <div className="flex h-full min-h-0 overflow-hidden" data-document-presentation-mode="read">
       {isMobile ? (
         <>
           <MobileDocumentWrapper

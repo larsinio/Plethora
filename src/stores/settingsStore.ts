@@ -1,3 +1,6 @@
+import { cleanYouTubeSettings, cleanTranscriptStorage } from "../lib/transcript/retiredSettings";
+import type { SessionTimingPolicy } from "../types/learningActivity";
+import type { SessionFocusProfile } from "../lib/daqe/orchestrator";
 import { normalizeMaterialPreferences, type MaterialPreferences } from '../themes/materials';
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -126,7 +129,14 @@ export interface PostponeSettings {
 /**
  * Learning Settings
  */
+export interface GuidedSessionPreferences {
+  profilePolicies?: Partial<Record<SessionFocusProfile, SessionTimingPolicy>>;
+  inactivitySeconds?: number;
+  budgetMinutes?: number | null;
+}
+
 export interface LearningSettings {
+  guidedSession?: GuidedSessionPreferences;
   algorithm: SchedulerId;
   newCardsPerDay: number;
   reviewsPerDay: number;
@@ -305,6 +315,10 @@ interface AppearanceSettings {
   fontSize: number;
   fontFamily: string;
   visualFeedbackEnabled?: boolean;
+  themeQualityPreset?: "off" | "battery-saver" | "low" | "balanced" | "high" | "ultra" | "auto";
+  themeBackdropBlurEnabled?: boolean;
+  soundscapeEnabled?: boolean;
+  soundscapeVolume?: number;
   themeCustomizations?: {
     primaryColor?: string;
     fontFamily?: string;
@@ -439,6 +453,7 @@ export interface AIControlsSettings {
  * AI Settings
  */
 interface AISettings {
+  antigravityAutomaticDiagramsEnabled?: boolean;
   strictLocalOnly?: boolean;
   enabled: boolean;
   provider: "openai" | "anthropic" | "openrouter" | "ollama";
@@ -634,6 +649,8 @@ interface DaqeSettings {
   clefDecisionModelId?: string | null;
   /** Which OpenAI decision model to call. */
   openaiDecisionModelId?: string | null;
+  /** Which Gemini decision model to call. */
+  geminiDecisionModelId?: string | null;
   /** Cloudflare account id, required by Clef. */
   cloudflareAccountId: string | null;
   /**
@@ -645,6 +662,8 @@ interface DaqeSettings {
   allowRemoteDecisionModel: boolean;
   /** Master switch for adaptive ranking. */
   rankingEnabled: boolean;
+  /** Automatically start the local Laya server when Plethora launches (desktop). */
+  autoStartLaya?: boolean;
   /** A user-installed local decision engine, when one is configured. */
   decisionEngine?: { baseUrl: string; model: string; timeoutMs?: number } | null;
   /**
@@ -684,11 +703,19 @@ interface SmartQueueSettings {
 /**
  * Scroll Queue Settings
  */
+export type ReadingControlsPosition = "bottom" | "top" | "left" | "right";
+
+export function resolveReadingControlsPosition(value: unknown): ReadingControlsPosition {
+  return value === "top" || value === "left" || value === "right" ? value : "bottom";
+}
+
 interface ScrollQueueSettings {
   /** Target share of each item type in a composed scroll session (0-100 each; need not sum to 100). */
   composition: { documents: number; extracts: number; flashcards: number };
   autoProceed: boolean; // Auto-proceed to next item in the queue when a video/audio ends
+  wheelNavigationEnabled?: boolean; // Navigate to next/prev item on mouse wheel at scroll boundaries
   ratingOrbsPosition?: "left" | "right" | "top" | "bottom"; // Snapped position of rating orbs
+  readingControlsPosition?: ReadingControlsPosition;
 }
 
 /**
@@ -716,7 +743,10 @@ function mergeScrollQueueSettings(persisted?: Partial<ScrollQueueSettings>): Scr
   const merged: ScrollQueueSettings = {
     composition: legacy.composition ?? defaultSettings.scrollQueue.composition,
     autoProceed: legacy.autoProceed ?? defaultSettings.scrollQueue.autoProceed,
+    wheelNavigationEnabled:
+      legacy.wheelNavigationEnabled ?? defaultSettings.scrollQueue.wheelNavigationEnabled ?? true,
     ratingOrbsPosition: legacy.ratingOrbsPosition ?? defaultSettings.scrollQueue.ratingOrbsPosition,
+    readingControlsPosition: resolveReadingControlsPosition(legacy.readingControlsPosition),
   };
   if (legacy.composition === undefined && typeof legacy.flashcardPercentage === "number") {
     const pct = Math.min(100, Math.max(0, legacy.flashcardPercentage));
@@ -813,12 +843,6 @@ export interface RSSSummarySettings {
 interface YouTubeSettings {
   apiKey?: string;
   enabled: boolean;
-  /** Custom YouTube transcript API server base URL */
-  transcriptServerUrl?: string;
-  /** API Key to authenticate with the custom transcript server */
-  transcriptServerApiKey?: string;
-  /** Whether on-device transcript fetching is enabled */
-  transcriptOnDeviceEnabled: boolean;
 }
 
 /**
@@ -1154,6 +1178,11 @@ export interface Settings {
   embedding: EmbeddingSettings;
   handsFreeStudy: HandsFreeStudySettings;
   languageLearning: LanguageLearningSettings;
+  studyMode: import("../types/studyMode").StudyModeSettings;
+  learningCoach?: {
+    proactivity: "off" | "gentle" | "balanced" | "proactive";
+    enableOptionalMotivation: boolean;
+  };
   sponsorBlock: SponsorBlockSettings;
   mediaPlayback: MediaPlaybackSettings;
   plethora?: PlethoraSettings;
@@ -1253,6 +1282,10 @@ export const defaultSettings: Settings = {
     theme: "system",
     fontSize: 14,
     fontFamily: "system-ui",
+    themeQualityPreset: "auto",
+    themeBackdropBlurEnabled: true,
+    soundscapeEnabled: false,
+    soundscapeVolume: 0.25,
   },
   interface: {
     showSidebar: true,
@@ -1519,10 +1552,12 @@ export const defaultSettings: Settings = {
     openrouterDecisionModelId: null,
     clefDecisionModelId: null,
     openaiDecisionModelId: null,
+    geminiDecisionModelId: null,
     cloudflareAccountId: null,
     allowRemoteDecisionModel: false,
     // Off until the user opts in: see DaqeSettings.rankingEnabled.
     rankingEnabled: false,
+    autoStartLaya: false,
     decisionEngine: null,
     sessionGoal: "",
     recentGoals: [],
@@ -1543,7 +1578,9 @@ export const defaultSettings: Settings = {
   scrollQueue: {
     composition: { documents: 60, extracts: 15, flashcards: 25 },
     autoProceed: false, // Auto-proceed to next item in the queue when a video/audio ends
+    wheelNavigationEnabled: true, // Preserve existing wheel navigation default; users can disable it
     ratingOrbsPosition: "right", // Snapped position of rating orbs
+    readingControlsPosition: "bottom",
   },
   rssQueue: {
     includeInQueue: true,
@@ -1572,9 +1609,6 @@ export const defaultSettings: Settings = {
   youtube: {
     apiKey: undefined,
     enabled: false,
-    transcriptServerUrl: undefined,
-    transcriptServerApiKey: undefined,
-    transcriptOnDeviceEnabled: true,
   },
   features: {
     notebooklmEnabled: false,
@@ -1655,6 +1689,20 @@ export const defaultSettings: Settings = {
     suggestionsEnabled: true,
     showUnavailableProviders: true,
   },
+  studyMode: {
+    showEntryPoints: true,
+    rememberModePerSource: false,
+    enablePersonalization: false,
+    checkSuggestionMode: "manual",
+    questionFrequency: "section",
+    localOnlyPreferred: false,
+    enableCaching: true,
+    enableEfficacyMeasurement: false,
+  },
+  learningCoach: {
+    proactivity: "gentle",
+    enableOptionalMotivation: false,
+  },
   sponsorBlock: defaultSponsorBlockSettings,
   mediaPlayback: {
     compatibilityMode: "automatic-inexpensive",
@@ -1729,6 +1777,7 @@ export const useSettingsStore = create<SettingsState>()(
             settings: {
               ...state.settings,
               ...updates,
+              ...(updates.youtube ? { youtube: cleanYouTubeSettings(updates.youtube) } : {}),
               ...(nextLearning ? { learning: { ...state.settings.learning, ...nextLearning } } : {}),
             },
           };
@@ -1748,7 +1797,7 @@ export const useSettingsStore = create<SettingsState>()(
               ...state.settings,
               [category]: {
                 ...state.settings[category],
-                ...nextCategory,
+                ...(category === "youtube" ? cleanYouTubeSettings(nextCategory) : nextCategory),
                 ...(category === "appearance" && "materialPreferences" in updates
                   ? { materialPreferences: normalizeMaterialPreferences(updates.materialPreferences) }
                   : {}),
@@ -1788,7 +1837,7 @@ export const useSettingsStore = create<SettingsState>()(
       storage: createJSONStorage(() => ({
         getItem: (name: string) => migratedGetItem(name),
         setItem: (name: string, value: string) => {
-          try { localStorage.setItem(name, value); } catch { /* full */ }
+          try { const clean = cleanTranscriptStorage(name, value); if (clean !== null) localStorage.setItem(name, clean); } catch { /* full */ }
         },
         removeItem: (name: string) => {
           try { localStorage.removeItem(name); } catch { /* blocked */ }
@@ -2131,7 +2180,7 @@ export const useSettingsStore = create<SettingsState>()(
           rssQueue: { ...defaultSettings.rssQueue, ...persisted.rssQueue },
           podcastQueue: { ...defaultSettings.podcastQueue, ...persisted.podcastQueue },
           rssSummary: { ...defaultSettings.rssSummary, ...persisted.rssSummary },
-          youtube: { ...defaultSettings.youtube, ...persisted.youtube },
+          youtube: cleanYouTubeSettings({ ...defaultSettings.youtube, ...persisted.youtube }),
           mediaPlayback: mergeMediaPlaybackSettings(persisted.mediaPlayback),
           features: mergeFeaturePreferences(persisted.features),
           foundryLocal: {
@@ -2148,6 +2197,20 @@ export const useSettingsStore = create<SettingsState>()(
           languageLearning: {
             ...defaultSettings.languageLearning,
             ...persisted.languageLearning,
+          },
+          studyMode: {
+            ...defaultSettings.studyMode,
+            ...persisted.studyMode,
+          },
+          learningCoach: {
+            proactivity:
+              persisted.learningCoach?.proactivity ??
+              defaultSettings.learningCoach?.proactivity ??
+              "gentle",
+            enableOptionalMotivation:
+              persisted.learningCoach?.enableOptionalMotivation ??
+              defaultSettings.learningCoach?.enableOptionalMotivation ??
+              false,
           },
           plethora: {
             ...defaultSettings.plethora,

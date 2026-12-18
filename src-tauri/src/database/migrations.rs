@@ -5933,6 +5933,1490 @@ pub const MIGRATIONS: &[Migration] = &[
         END;
         "#,
     ),
+    // Migration 152: Mirage Vision Engine visual metadata & SQLite FTS5 visual search
+    Migration::new(
+        "152_mirage_visual_search",
+        r#"
+        CREATE TABLE IF NOT EXISTS image_visual_metadata (
+            asset_id TEXT PRIMARY KEY REFERENCES image_assets(id) ON DELETE CASCADE,
+            scene_description TEXT NOT NULL DEFAULT '',
+            objects_text TEXT NOT NULL DEFAULT '',
+            objects_json TEXT NOT NULL DEFAULT '[]',
+            ocr_text TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            relations_json TEXT NOT NULL DEFAULT '[]',
+            raw_json TEXT NOT NULL DEFAULT '{}',
+            indexed_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_image_visual_metadata_indexed_at
+            ON image_visual_metadata(indexed_at);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS image_visual_search_fts USING fts5(
+            asset_id UNINDEXED,
+            scene_text,
+            objects_text,
+            ocr_text,
+            tags_text,
+            tokenize = 'porter unicode61'
+        );
+
+        DROP TRIGGER IF EXISTS image_visual_search_fts_insert;
+        DROP TRIGGER IF EXISTS image_visual_search_fts_update;
+        DROP TRIGGER IF EXISTS image_visual_search_fts_delete;
+
+        CREATE TRIGGER image_visual_search_fts_insert AFTER INSERT ON image_visual_metadata BEGIN
+            INSERT INTO image_visual_search_fts(asset_id, scene_text, objects_text, ocr_text, tags_text)
+            VALUES (NEW.asset_id, NEW.scene_description, NEW.objects_text, NEW.ocr_text, NEW.tags_json);
+        END;
+
+        CREATE TRIGGER image_visual_search_fts_update AFTER UPDATE ON image_visual_metadata BEGIN
+            DELETE FROM image_visual_search_fts WHERE asset_id = OLD.asset_id;
+            INSERT INTO image_visual_search_fts(asset_id, scene_text, objects_text, ocr_text, tags_text)
+            VALUES (NEW.asset_id, NEW.scene_description, NEW.objects_text, NEW.ocr_text, NEW.tags_json);
+        END;
+
+        CREATE TRIGGER image_visual_search_fts_delete AFTER DELETE ON image_visual_metadata BEGIN
+            DELETE FROM image_visual_search_fts WHERE asset_id = OLD.asset_id;
+        END;
+        "#,
+    ),
+    Migration::new(
+        "153_study_reading_trails",
+        r#"
+        CREATE TABLE study_reading_trails (
+            version_id TEXT PRIMARY KEY REFERENCES study_plan_versions(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL CHECK (revision > 0),
+            manifest_json TEXT NOT NULL,
+            session_json TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL
+        );
+        "#,
+    ),
+    Migration::new(
+        "154_guided_study_trails",
+        r#"
+        CREATE TABLE learning_segments (
+            id TEXT PRIMARY KEY,
+            document_id TEXT NOT NULL,
+            document_revision TEXT NOT NULL,
+            format TEXT NOT NULL,
+            title TEXT NOT NULL,
+            parent_section_label TEXT,
+            start_locator_json TEXT NOT NULL,
+            end_locator_json TEXT NOT NULL,
+            start_offset INTEGER,
+            end_offset INTEGER,
+            excerpt_preview TEXT NOT NULL,
+            word_count INTEGER NOT NULL DEFAULT 0,
+            estimated_duration_seconds INTEGER NOT NULL DEFAULT 0,
+            structural_class TEXT NOT NULL,
+            instructional_role TEXT NOT NULL,
+            quality_score REAL,
+            quality_rationale TEXT,
+            validation_status TEXT NOT NULL,
+            readiness_status TEXT NOT NULL,
+            generator_version TEXT NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            provenance_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_learning_segments_doc_rev
+            ON learning_segments(document_id, document_revision);
+
+        CREATE TABLE learning_segment_objectives (
+            id TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL REFERENCES study_plans(id) ON DELETE CASCADE,
+            version_id TEXT NOT NULL REFERENCES study_plan_versions(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL,
+            objective_index INTEGER NOT NULL,
+            segment_id TEXT NOT NULL REFERENCES learning_segments(id) ON DELETE CASCADE,
+            coverage_status TEXT NOT NULL,
+            alignment_score REAL,
+            selection_rationale TEXT NOT NULL,
+            is_primary INTEGER NOT NULL DEFAULT 1,
+            is_required INTEGER NOT NULL DEFAULT 1,
+            authored_override INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_lso_version_node_obj
+            ON learning_segment_objectives(version_id, node_id, objective_index);
+        CREATE INDEX idx_lso_segment
+            ON learning_segment_objectives(segment_id);
+
+        CREATE TABLE study_trail_items (
+            id TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL REFERENCES study_plans(id) ON DELETE CASCADE,
+            version_id TEXT NOT NULL REFERENCES study_plan_versions(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL,
+            objective_index INTEGER NOT NULL,
+            segment_id TEXT REFERENCES learning_segments(id) ON DELETE SET NULL,
+            trail_order INTEGER NOT NULL,
+            session_group_id TEXT,
+            status TEXT NOT NULL,
+            reading_progress REAL NOT NULL DEFAULT 0.0,
+            last_locator_json TEXT,
+            is_required INTEGER NOT NULL DEFAULT 1,
+            is_remediation INTEGER NOT NULL DEFAULT 0,
+            remediation_gap_id TEXT,
+            manual_order_override INTEGER,
+            rejected_reason TEXT,
+            planner_rationale TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_study_trail_items_version_order
+            ON study_trail_items(version_id, trail_order);
+
+        CREATE TABLE formative_check_results (
+            id TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL REFERENCES study_plans(id) ON DELETE CASCADE,
+            version_id TEXT NOT NULL REFERENCES study_plan_versions(id) ON DELETE CASCADE,
+            trail_item_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            objective_index INTEGER NOT NULL,
+            prompt_format TEXT NOT NULL,
+            prompt_text TEXT NOT NULL,
+            learner_response TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            feedback TEXT NOT NULL,
+            recommended_segment_id TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX idx_formative_checks_trail_item
+            ON formative_check_results(trail_item_id, created_at);
+        "#,
+    ),
+    Migration::new(
+        "155_rss_smart_feeds",
+        r#"
+        CREATE TABLE IF NOT EXISTS rss_smart_feeds (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            inclusion_criteria TEXT NOT NULL DEFAULT '',
+            exclusion_criteria TEXT NOT NULL DEFAULT '',
+            source_scope TEXT NOT NULL DEFAULT 'all'
+                CHECK(source_scope IN ('all', 'selected_feeds', 'selected_folders', 'external_discovery')),
+            source_scope_config TEXT NOT NULL DEFAULT '{}',
+            classification_mode TEXT NOT NULL DEFAULT 'fast_local'
+                CHECK(classification_mode IN ('fast_local', 'intelligent_local', 'cloud', 'hybrid')),
+            curation_strictness TEXT NOT NULL DEFAULT 'balanced'
+                CHECK(curation_strictness IN ('broad', 'balanced', 'strict')),
+            minimum_relevance REAL,
+            freshness_window_days INTEGER,
+            sort_order TEXT NOT NULL DEFAULT 'relevance'
+                CHECK(sort_order IN ('relevance', 'newest', 'oldest', 'unread_first')),
+            group_similar_stories INTEGER NOT NULL DEFAULT 1,
+            is_enabled INTEGER NOT NULL DEFAULT 1,
+            cloud_consent_granted INTEGER NOT NULL DEFAULT 0,
+            preferred_provider TEXT,
+            preferred_model TEXT,
+            definition_revision INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_evaluated_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_rss_smart_feeds_enabled
+            ON rss_smart_feeds(is_enabled, updated_at);
+
+        CREATE TABLE IF NOT EXISTS rss_smart_feed_matches (
+            smart_feed_id TEXT NOT NULL REFERENCES rss_smart_feeds(id) ON DELETE CASCADE,
+            article_id TEXT NOT NULL REFERENCES rss_articles(id) ON DELETE CASCADE,
+            decision TEXT NOT NULL
+                CHECK(decision IN ('INCLUDE', 'EXCLUDE', 'UNCERTAIN', 'PENDING')),
+            relevance_score REAL NOT NULL DEFAULT 0.0,
+            ranking_score REAL NOT NULL DEFAULT 0.0,
+            decision_reason TEXT NOT NULL DEFAULT '',
+            matched_evidence TEXT NOT NULL DEFAULT '[]',
+            decision_source TEXT NOT NULL DEFAULT 'fast_local',
+            content_hash TEXT NOT NULL DEFAULT '',
+            definition_revision INTEGER NOT NULL DEFAULT 1,
+            classifier_version TEXT NOT NULL DEFAULT 'v1',
+            embedding_provider TEXT NOT NULL DEFAULT '',
+            embedding_model TEXT NOT NULL DEFAULT '',
+            evaluation_status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(evaluation_status IN ('pending', 'completed', 'completed_lexical', 'deferred', 'error')),
+            error_message TEXT,
+            is_user_override INTEGER NOT NULL DEFAULT 0,
+            evaluated_at TEXT NOT NULL,
+            PRIMARY KEY (smart_feed_id, article_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_smart_feed_matches_feed_decision_rank
+            ON rss_smart_feed_matches(smart_feed_id, decision, ranking_score DESC, evaluated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_smart_feed_matches_article
+            ON rss_smart_feed_matches(article_id, decision);
+
+        CREATE TABLE IF NOT EXISTS rss_smart_feed_feedback (
+            id TEXT PRIMARY KEY,
+            smart_feed_id TEXT NOT NULL REFERENCES rss_smart_feeds(id) ON DELETE CASCADE,
+            article_id TEXT NOT NULL REFERENCES rss_articles(id) ON DELETE CASCADE,
+            feedback_type TEXT NOT NULL
+                CHECK(feedback_type IN ('SHOULD_INCLUDE', 'SHOULD_EXCLUDE', 'UNDO')),
+            previous_decision TEXT,
+            note TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_smart_feed_feedback_feed_created
+            ON rss_smart_feed_feedback(smart_feed_id, created_at ASC);
+
+        CREATE INDEX IF NOT EXISTS idx_smart_feed_feedback_article
+            ON rss_smart_feed_feedback(smart_feed_id, article_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS rss_smart_feed_embeddings (
+            smart_feed_id TEXT NOT NULL REFERENCES rss_smart_feeds(id) ON DELETE CASCADE,
+            role TEXT NOT NULL
+                CHECK(role IN ('positive', 'negative', 'feedback_pos', 'feedback_neg')),
+            definition_revision INTEGER NOT NULL DEFAULT 1,
+            provider TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            dimension INTEGER NOT NULL DEFAULT 0,
+            embedding BLOB NOT NULL,
+            weight REAL NOT NULL DEFAULT 1.0,
+            content_hash TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (smart_feed_id, role)
+        );
+        "#,
+    ),
+    Migration::new(
+        "156_pdf_page_evidence",
+        r#"
+        CREATE TABLE pdf_page_evidence (
+            document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            source_revision TEXT NOT NULL,
+            projection_version INTEGER NOT NULL,
+            page_number INTEGER NOT NULL CHECK(page_number > 0),
+            blocks_json TEXT NOT NULL,
+            PRIMARY KEY (document_id, source_revision, projection_version, page_number)
+        );
+
+        UPDATE semantic_chunks
+        SET location_json = json_remove(location_json, '$.pageNumber', '$.pageRects')
+        WHERE source_type = 'document'
+          AND document_id IN (SELECT id FROM documents WHERE file_type = 'pdf')
+          AND CASE WHEN json_valid(location_json) THEN
+              json_extract(location_json, '$.sourceType') = 'pdf'
+              AND json_type(location_json, '$.pdfEvidence.version') IS NULL
+              ELSE false END;
+
+        UPDATE ai_index_state SET state = 'stale'
+        WHERE document_id IN (
+            SELECT id FROM documents WHERE file_type = 'pdf' AND is_ai_excluded = 0
+        );
+        "#,
+    ),
+    Migration::new(
+        "157_language_lexical_coverage",
+        r#"
+        CREATE TABLE IF NOT EXISTS language_lexical_coverage_results (
+            coverage_key TEXT PRIMARY KEY,
+            document_id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            content_fingerprint TEXT NOT NULL,
+            processor_version TEXT NOT NULL,
+            lexicon_state_version TEXT NOT NULL,
+            policy_version TEXT NOT NULL,
+            threshold_version TEXT NOT NULL,
+            method TEXT NOT NULL,
+            freshness TEXT NOT NULL CHECK (freshness IN ('pending', 'fresh', 'stale', 'unavailable', 'failed')),
+            summary_json TEXT,
+            unique_vocab_json TEXT,
+            error TEXT,
+            computed_at INTEGER,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (profile_id) REFERENCES language_profiles(id) ON DELETE CASCADE,
+            FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_coverage_results_document_profile
+            ON language_lexical_coverage_results(document_id, profile_id);
+
+        CREATE INDEX IF NOT EXISTS idx_language_coverage_results_versions
+            ON language_lexical_coverage_results(
+                document_id,
+                profile_id,
+                content_fingerprint,
+                processor_version,
+                lexicon_state_version,
+                policy_version,
+                threshold_version
+            );
+
+        CREATE TABLE IF NOT EXISTS language_lexical_coverage_chunks (
+            coverage_key TEXT NOT NULL REFERENCES language_lexical_coverage_results(coverage_key) ON DELETE CASCADE,
+            chunk_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            total_weight REAL NOT NULL,
+            counted_token_count INTEGER NOT NULL,
+            result_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (coverage_key, chunk_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_coverage_chunks_order
+            ON language_lexical_coverage_chunks(coverage_key, chunk_index);
+
+        CREATE TABLE IF NOT EXISTS language_lexical_coverage_chunk_entries (
+            coverage_key TEXT NOT NULL,
+            chunk_id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            document_id TEXT NOT NULL,
+            lexical_entry_id TEXT NOT NULL,
+            PRIMARY KEY (coverage_key, chunk_id, lexical_entry_id),
+            FOREIGN KEY (coverage_key, chunk_id)
+                REFERENCES language_lexical_coverage_chunks(coverage_key, chunk_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (profile_id) REFERENCES language_profiles(id) ON DELETE CASCADE,
+            FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_coverage_reverse_entry
+            ON language_lexical_coverage_chunk_entries(profile_id, lexical_entry_id);
+
+        CREATE INDEX IF NOT EXISTS idx_language_coverage_reverse_document
+            ON language_lexical_coverage_chunk_entries(document_id, profile_id, chunk_id);
+
+        CREATE TABLE IF NOT EXISTS language_lexical_coverage_jobs (
+            job_id TEXT PRIMARY KEY,
+            coverage_key TEXT NOT NULL,
+            document_id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'cancelled', 'failed', 'stale')),
+            next_chunk_index INTEGER NOT NULL DEFAULT 0,
+            completed_chunks INTEGER NOT NULL DEFAULT 0,
+            completed_units INTEGER NOT NULL DEFAULT 0,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (profile_id) REFERENCES language_profiles(id) ON DELETE CASCADE,
+            FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_coverage_jobs_document_profile
+            ON language_lexical_coverage_jobs(document_id, profile_id, updated_at);
+        "#,
+    ),
+    Migration::new(
+        "158_language_packs_and_dictionaries",
+        r#"
+        CREATE TABLE IF NOT EXISTS language_packs (
+            id TEXT PRIMARY KEY,
+            language_tag TEXT NOT NULL,
+            target_language TEXT NOT NULL,
+            base_language TEXT,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('dictionary', 'morphology', 'readings', 'frequency', 'bundle')),
+            format TEXT NOT NULL CHECK (format IN ('json', 'tsv', 'yomichan-zip', 'stardict', 'kaikki-jsonl')),
+            version TEXT NOT NULL,
+            source_url TEXT,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            entry_count INTEGER NOT NULL DEFAULT 0,
+            license TEXT NOT NULL,
+            attribution TEXT NOT NULL,
+            capabilities_json TEXT NOT NULL DEFAULT '{}',
+            install_path TEXT,
+            status TEXT NOT NULL DEFAULT 'installed' CHECK (status IN ('installed', 'corrupt', 'removed')),
+            error TEXT,
+            installed_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            last_verified_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_packs_lang_status
+            ON language_packs(language_tag, status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS language_dictionary_entries (
+            id TEXT PRIMARY KEY,
+            pack_id TEXT NOT NULL REFERENCES language_packs(id) ON DELETE CASCADE,
+            language_tag TEXT NOT NULL,
+            headword TEXT NOT NULL,
+            normalized_headword TEXT NOT NULL,
+            reading TEXT,
+            lemma TEXT,
+            part_of_speech TEXT,
+            morphology_json TEXT NOT NULL DEFAULT '{}',
+            senses_json TEXT NOT NULL DEFAULT '[]',
+            examples_json TEXT NOT NULL DEFAULT '[]',
+            frequency_rank INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_dict_entries_lookup
+            ON language_dictionary_entries(language_tag, normalized_headword);
+        CREATE INDEX IF NOT EXISTS idx_language_dict_entries_lemma
+            ON language_dictionary_entries(language_tag, lemma);
+        CREATE INDEX IF NOT EXISTS idx_language_dict_entries_pack
+            ON language_dictionary_entries(pack_id);
+        "#,
+    ),
+    Migration::new(
+        "159_language_analytics_and_generation",
+        r#"
+        CREATE TABLE IF NOT EXISTS language_analytics_daily (
+            profile_id TEXT NOT NULL REFERENCES language_profiles(id) ON DELETE CASCADE,
+            day_utc TEXT NOT NULL,
+            metrics_json TEXT NOT NULL DEFAULT '{}',
+            event_cursor INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (profile_id, day_utc)
+        );
+
+        CREATE TABLE IF NOT EXISTS language_analytics_events (
+            id TEXT PRIMARY KEY,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            profile_id TEXT NOT NULL REFERENCES language_profiles(id) ON DELETE CASCADE,
+            event_kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            occurred_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_analytics_events_profile_time
+            ON language_analytics_events(profile_id, occurred_at DESC);
+
+        CREATE TABLE IF NOT EXISTS language_generated_documents (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL REFERENCES language_profiles(id) ON DELETE CASCADE,
+            document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+            source_document_id TEXT,
+            action_kind TEXT NOT NULL,
+            target_coverage REAL,
+            measured_coverage REAL,
+            provider_id TEXT,
+            model_id TEXT,
+            prompt_summary TEXT,
+            provenance_json TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_generated_docs_profile_time
+            ON language_generated_documents(profile_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS language_translation_cache (
+            cache_key TEXT PRIMARY KEY,
+            profile_id TEXT REFERENCES language_profiles(id) ON DELETE CASCADE,
+            source_lang TEXT NOT NULL,
+            target_lang TEXT NOT NULL,
+            source_hash TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            provider_version TEXT NOT NULL,
+            translation_text TEXT NOT NULL,
+            confidence REAL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_language_translation_cache_lookup
+            ON language_translation_cache(source_lang, target_lang, source_hash, provider_id);
+        "#,
+    ),
+    Migration::new(
+        "160_study_plan_language_profile",
+        r#"
+        ALTER TABLE study_plans ADD COLUMN language_profile_id TEXT REFERENCES language_profiles(id) ON DELETE SET NULL;
+        ALTER TABLE study_plans ADD COLUMN target_proficiency TEXT;
+        ALTER TABLE study_plans ADD COLUMN language_focus_json TEXT;
+        CREATE INDEX IF NOT EXISTS idx_study_plans_language_profile
+            ON study_plans(language_profile_id);
+        "#,
+    ),
+    Migration::new(
+        "161_smart_feed_passages_and_diagnostics",
+        r#"
+        ALTER TABLE rss_smart_feeds ADD COLUMN evaluation_depth TEXT NOT NULL DEFAULT 'adaptive'
+            CHECK(evaluation_depth IN ('fast', 'adaptive', 'thorough'));
+
+        ALTER TABLE rss_smart_feed_matches ADD COLUMN evaluation_depth TEXT NOT NULL DEFAULT 'adaptive';
+        ALTER TABLE rss_smart_feed_matches ADD COLUMN content_provenance TEXT NOT NULL DEFAULT 'summary_only';
+        ALTER TABLE rss_smart_feed_matches ADD COLUMN passages_evaluated INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE rss_smart_feed_matches ADD COLUMN passages_total INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE rss_smart_feed_matches ADD COLUMN inference_calls INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE rss_smart_feed_matches ADD COLUMN unexpected_truncation INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE rss_smart_feed_matches ADD COLUMN diagnostics_json TEXT;
+
+        CREATE TABLE IF NOT EXISTS rss_article_passages (
+            id TEXT PRIMARY KEY,
+            article_id TEXT NOT NULL REFERENCES rss_articles(id) ON DELETE CASCADE,
+            content_hash TEXT NOT NULL,
+            passage_index INTEGER NOT NULL,
+            start_char INTEGER NOT NULL,
+            end_char INTEGER NOT NULL,
+            section_heading TEXT,
+            token_count INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            provenance TEXT NOT NULL,
+            chunker_version TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_rss_article_passages_article_hash
+            ON rss_article_passages(article_id, content_hash, passage_index);
+
+        CREATE TABLE IF NOT EXISTS rss_article_passage_embeddings (
+            passage_id TEXT PRIMARY KEY REFERENCES rss_article_passages(id) ON DELETE CASCADE,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            dimension INTEGER NOT NULL,
+            embedding BLOB NOT NULL,
+            content_hash TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_rss_article_passage_embeddings_model
+            ON rss_article_passage_embeddings(provider, model, dimension);
+        "#,
+    ),
+    Migration::new(
+        "162_study_mode_foundation",
+        r#"
+        CREATE TABLE IF NOT EXISTS study_mode_sessions (
+            id TEXT PRIMARY KEY,
+            scope_kind TEXT NOT NULL CHECK(scope_kind IN ('standalone_document', 'standalone_selection', 'study_plan_topic', 'study_plan_segment')),
+            document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+            study_plan_id TEXT REFERENCES study_plans(id) ON DELETE CASCADE,
+            plan_version_id TEXT,
+            topic_id TEXT,
+            segment_id TEXT,
+            source_revision TEXT NOT NULL DEFAULT '',
+            knowledge_authority TEXT NOT NULL DEFAULT 'source-only',
+            active_view TEXT NOT NULL DEFAULT 'learn',
+            last_locator_json TEXT,
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'completed', 'archived')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_study_mode_sessions_doc
+            ON study_mode_sessions(document_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_study_mode_sessions_plan
+            ON study_mode_sessions(study_plan_id, plan_version_id, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS study_mode_artifacts (
+            id TEXT PRIMARY KEY,
+            session_id TEXT REFERENCES study_mode_sessions(id) ON DELETE CASCADE,
+            artifact_type TEXT NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            scope_key TEXT NOT NULL,
+            source_ids_json TEXT NOT NULL DEFAULT '[]',
+            source_revision TEXT NOT NULL DEFAULT '',
+            anchors_json TEXT NOT NULL DEFAULT '[]',
+            segment_ids_json TEXT NOT NULL DEFAULT '[]',
+            concept_ids_json TEXT NOT NULL DEFAULT '[]',
+            objective_ids_json TEXT NOT NULL DEFAULT '[]',
+            plan_id TEXT,
+            plan_version_id TEXT,
+            preference_fingerprint TEXT NOT NULL DEFAULT '',
+            task_id TEXT NOT NULL,
+            task_version TEXT NOT NULL DEFAULT '1',
+            prompt_version TEXT NOT NULL DEFAULT '1',
+            provider_id TEXT,
+            model_id TEXT,
+            knowledge_authority TEXT NOT NULL DEFAULT 'source-only',
+            validation_status TEXT NOT NULL DEFAULT 'pending' CHECK(validation_status IN ('pending', 'verified', 'repaired', 'rejected', 'stale')),
+            quality_eval_json TEXT,
+            payload_json TEXT NOT NULL,
+            is_stale INTEGER NOT NULL DEFAULT 0,
+            is_locked INTEGER NOT NULL DEFAULT 0,
+            dismissed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_study_mode_artifacts_scope
+            ON study_mode_artifacts(scope_key, artifact_type, is_stale, dismissed);
+        CREATE INDEX IF NOT EXISTS idx_study_mode_artifacts_session
+            ON study_mode_artifacts(session_id, artifact_type);
+        "#,
+    ),
+    Migration::new(
+        "163_study_learner_preferences",
+        r#"
+        CREATE TABLE IF NOT EXISTS study_learner_preferences (
+            id TEXT PRIMARY KEY,
+            subject_key TEXT NOT NULL UNIQUE,
+            knowledge_level TEXT,
+            interests_json TEXT NOT NULL DEFAULT '[]',
+            familiar_domains_json TEXT NOT NULL DEFAULT '[]',
+            explanation_detail TEXT NOT NULL DEFAULT 'balanced',
+            vocabulary_tolerance TEXT NOT NULL DEFAULT 'standard',
+            explanation_language TEXT,
+            teaching_approach TEXT NOT NULL DEFAULT 'balanced',
+            example_preference TEXT NOT NULL DEFAULT 'everyday',
+            question_difficulty TEXT NOT NULL DEFAULT 'adaptive',
+            updated_at TEXT NOT NULL
+        );
+        "#,
+    ),
+    Migration::new(
+        "164_study_formative_questions",
+        r#"
+        CREATE TABLE IF NOT EXISTS study_formative_questions (
+            id TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL DEFAULT 1,
+            scope_key TEXT NOT NULL,
+            session_id TEXT REFERENCES study_mode_sessions(id) ON DELETE SET NULL,
+            segment_id TEXT,
+            concept_ids_json TEXT NOT NULL DEFAULT '[]',
+            objective_ids_json TEXT NOT NULL DEFAULT '[]',
+            question_kind TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            options_json TEXT,
+            answer_key_json TEXT NOT NULL,
+            rubric_json TEXT,
+            difficulty INTEGER NOT NULL DEFAULT 2,
+            question_fingerprint TEXT NOT NULL,
+            source_refs_json TEXT NOT NULL DEFAULT '[]',
+            knowledge_authority TEXT NOT NULL DEFAULT 'source-only',
+            provenance_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_study_formative_questions_scope
+            ON study_formative_questions(scope_key, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS study_formative_submissions (
+            id TEXT PRIMARY KEY,
+            submission_key TEXT NOT NULL UNIQUE,
+            question_id TEXT NOT NULL REFERENCES study_formative_questions(id) ON DELETE CASCADE,
+            question_revision INTEGER NOT NULL DEFAULT 1,
+            session_id TEXT REFERENCES study_mode_sessions(id) ON DELETE SET NULL,
+            selected_index INTEGER,
+            learner_response TEXT,
+            outcome TEXT NOT NULL CHECK(outcome IN ('understood', 'partial', 'needs_review')),
+            score REAL NOT NULL,
+            feedback TEXT NOT NULL,
+            misconception_detected TEXT,
+            grader_origin TEXT NOT NULL DEFAULT 'deterministic',
+            evidence_recorded INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_study_formative_submissions_question
+            ON study_formative_submissions(question_id, created_at DESC);
+        "#,
+    ),
+    Migration::new(
+        "165_study_efficacy_measurement",
+        r#"
+        CREATE TABLE IF NOT EXISTS study_efficacy_events (
+            id TEXT PRIMARY KEY,
+            session_id TEXT REFERENCES study_mode_sessions(id) ON DELETE SET NULL,
+            metric_kind TEXT NOT NULL,
+            concept_id TEXT,
+            score REAL,
+            latency_ms INTEGER,
+            cost_usd REAL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            recorded_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_study_efficacy_events_kind_time
+            ON study_efficacy_events(metric_kind, recorded_at DESC);
+        "#,
+    ),
+    Migration::new(
+        "166_study_mode_session_scope_key",
+        r#"
+        ALTER TABLE study_mode_sessions ADD COLUMN scope_key TEXT;
+        CREATE INDEX IF NOT EXISTS idx_study_mode_sessions_scope_key
+            ON study_mode_sessions(scope_key, updated_at DESC);
+        "#,
+    ),
+    Migration::new(
+        "167_podcast_chapters_and_ad_settings",
+        r#"
+        ALTER TABLE podcast_episodes ADD COLUMN chapters_url TEXT;
+        ALTER TABLE podcast_episodes ADD COLUMN chapters_type TEXT;
+        ALTER TABLE podcast_ad_settings ADD COLUMN show_skip_notifications INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE podcast_ad_settings ADD COLUMN boundary_snap_window_seconds REAL NOT NULL DEFAULT 2.5;
+        ALTER TABLE podcast_ad_settings ADD COLUMN auto_transcribe_on_download INTEGER NOT NULL DEFAULT 0;
+        "#,
+    ),
+    Migration::new(
+        "168_unify_learning_state_events",
+        r#"
+        CREATE TABLE IF NOT EXISTS learning_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            event_type TEXT NOT NULL CHECK (event_type IN (
+                'review_committed',
+                'review_undone',
+                'reading_progressed',
+                'reading_completed',
+                'extract_created',
+                'card_created',
+                'guided_check_completed',
+                'practice_attempted',
+                'assessment_submitted',
+                'assessment_graded',
+                'assessment_grade_invalidated',
+                'concept_mastery_declared',
+                'goal_created',
+                'goal_updated',
+                'goal_completed',
+                'session_started',
+                'session_paused',
+                'session_resumed',
+                'session_completed',
+                'remediation_completed'
+            )),
+            actor TEXT NOT NULL DEFAULT 'user' CHECK (actor IN ('user', 'system', 'sync')),
+            surface TEXT NOT NULL DEFAULT 'unknown' CHECK (surface IN (
+                'review', 'scroll_mode', 'quick_review', 'zen_review', 'queue',
+                'reader', 'study_mode', 'guided_trail', 'exam', 'unified_session',
+                'knowledge_atlas', 'today_dashboard', 'background', 'sync', 'unknown'
+            )),
+            session_id TEXT,
+            goal_id TEXT,
+            entity_kind TEXT NOT NULL CHECK (entity_kind IN (
+                'learning_item', 'extract', 'document', 'concept', 'study_plan',
+                'study_plan_node', 'assessment_attempt', 'exam_grade', 'guided_trail',
+                'learning_goal', 'learning_session', 'remediation'
+            )),
+            entity_id TEXT NOT NULL,
+            document_id TEXT,
+            is_local_only INTEGER NOT NULL DEFAULT 0 CHECK (is_local_only IN (0, 1)),
+            is_ai_excluded INTEGER NOT NULL DEFAULT 0 CHECK (is_ai_excluded IN (0, 1)),
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            occurred_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            retracted_by_event_id TEXT REFERENCES learning_events(id) ON DELETE SET NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_learning_events_entity
+            ON learning_events(entity_kind, entity_id, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_learning_events_type_occurred
+            ON learning_events(event_type, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_learning_events_document
+            ON learning_events(document_id) WHERE document_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_learning_events_session
+            ON learning_events(session_id) WHERE session_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_learning_events_goal
+            ON learning_events(goal_id) WHERE goal_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS learning_event_checkpoints (
+            consumer_id TEXT PRIMARY KEY,
+            last_seq INTEGER NOT NULL DEFAULT 0,
+            policy_version TEXT NOT NULL DEFAULT 'v1',
+            updated_at TEXT NOT NULL
+        );
+        "#,
+    ),
+    Migration::new(
+        "169_persistent_learner_model",
+        r#"
+        CREATE TABLE IF NOT EXISTS competency_evidence (
+            id TEXT PRIMARY KEY,
+            concept_id TEXT NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+            dimension TEXT NOT NULL CHECK (dimension IN (
+                'exposure', 'comprehension', 'retention', 'application', 'transfer'
+            )),
+            source_kind TEXT NOT NULL CHECK (source_kind IN (
+                'reading_progress', 'extract_created', 'guided_check',
+                'fsrs_review', 'socratic_practice', 'practice_attempt',
+                'exam_grade', 'diagnostic_grade', 'language_practice'
+            )),
+            source_event_id TEXT REFERENCES learning_events(id) ON DELETE SET NULL,
+            source_record_id TEXT NOT NULL,
+            evidence_group_id TEXT NOT NULL,
+            card_family_id TEXT,
+            session_id TEXT,
+            observed_score REAL CHECK (observed_score IS NULL OR (observed_score >= 0.0 AND observed_score <= 1.0)),
+            base_weight REAL NOT NULL CHECK (base_weight > 0.0 AND base_weight <= 2.0),
+            elapsed_days REAL,
+            hint_level INTEGER NOT NULL DEFAULT 0 CHECK (hint_level >= 0),
+            is_verified INTEGER NOT NULL DEFAULT 1 CHECK (is_verified IN (0, 1)),
+            is_invalidated INTEGER NOT NULL DEFAULT 0 CHECK (is_invalidated IN (0, 1)),
+            invalidated_by_event_id TEXT REFERENCES learning_events(id) ON DELETE SET NULL,
+            document_id TEXT,
+            is_local_only INTEGER NOT NULL DEFAULT 0 CHECK (is_local_only IN (0, 1)),
+            is_ai_excluded INTEGER NOT NULL DEFAULT 0 CHECK (is_ai_excluded IN (0, 1)),
+            occurred_at TEXT NOT NULL,
+            policy_version TEXT NOT NULL DEFAULT 'competency-v1',
+            created_at TEXT NOT NULL,
+            UNIQUE(concept_id, dimension, source_kind, source_record_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_competency_evidence_concept_dim
+            ON competency_evidence(concept_id, dimension, is_invalidated, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_competency_evidence_source_event
+            ON competency_evidence(source_event_id) WHERE source_event_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_competency_evidence_group
+            ON competency_evidence(concept_id, dimension, evidence_group_id);
+
+        CREATE TABLE IF NOT EXISTS competency_projections (
+            concept_id TEXT NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+            dimension TEXT NOT NULL CHECK (dimension IN (
+                'exposure', 'comprehension', 'retention', 'application', 'transfer'
+            )),
+            status TEXT NOT NULL CHECK (status IN (
+                'unknown', 'insufficient_evidence', 'needs_attention', 'developing', 'demonstrated'
+            )),
+            estimate REAL CHECK (estimate IS NULL OR (estimate >= 0.0 AND estimate <= 1.0)),
+            confidence REAL NOT NULL DEFAULT 0.0 CHECK (confidence >= 0.0 AND confidence <= 1.0),
+            effective_weight REAL NOT NULL DEFAULT 0.0,
+            raw_evidence_count INTEGER NOT NULL DEFAULT 0,
+            independent_groups INTEGER NOT NULL DEFAULT 0,
+            distinct_days INTEGER NOT NULL DEFAULT 0,
+            uncertainty_reasons_json TEXT NOT NULL DEFAULT '[]',
+            evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+            contains_local_only_evidence INTEGER NOT NULL DEFAULT 0 CHECK (contains_local_only_evidence IN (0, 1)),
+            contains_ai_excluded_evidence INTEGER NOT NULL DEFAULT 0 CHECK (contains_ai_excluded_evidence IN (0, 1)),
+            last_evidence_at TEXT,
+            policy_version TEXT NOT NULL DEFAULT 'competency-v1',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (concept_id, dimension)
+        );
+
+        CREATE TABLE IF NOT EXISTS learner_competency_declarations (
+            id TEXT PRIMARY KEY,
+            concept_id TEXT NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+            declared_level TEXT NOT NULL CHECK (declared_level IN (
+                'unfamiliar', 'familiar', 'confident', 'needs_refresh'
+            )),
+            note TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(concept_id)
+        );
+        "#,
+    ),
+    Migration::new(
+        "170_unified_learning_goals",
+        r#"
+        CREATE TABLE IF NOT EXISTS learning_goals (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT,
+            kind TEXT NOT NULL CHECK (kind IN (
+                'exploration', 'retention', 'mastery', 'deadline', 'skill', 'continuous', 'language'
+            )),
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN (
+                'active', 'paused', 'completed', 'archived'
+            )),
+            priority INTEGER NOT NULL DEFAULT 50 CHECK (priority >= 0 AND priority <= 100),
+            study_plan_id TEXT UNIQUE REFERENCES study_plans(id) ON DELETE SET NULL,
+            language_code TEXT,
+            target_date TEXT,
+            daily_minutes_budget INTEGER CHECK (daily_minutes_budget IS NULL OR (daily_minutes_budget >= 5 AND daily_minutes_budget <= 480)),
+            target_dimensions_json TEXT NOT NULL DEFAULT '["comprehension","retention"]',
+            target_mastery_threshold REAL NOT NULL DEFAULT 0.80 CHECK (target_mastery_threshold > 0.0 AND target_mastery_threshold <= 1.0),
+            policy_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_learning_goals_status_priority
+            ON learning_goals(status, priority DESC, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_learning_goals_target_date
+            ON learning_goals(target_date) WHERE target_date IS NOT NULL AND status = 'active';
+
+        CREATE TABLE IF NOT EXISTS learning_goal_sources (
+            id TEXT PRIMARY KEY,
+            goal_id TEXT NOT NULL REFERENCES learning_goals(id) ON DELETE CASCADE,
+            source_kind TEXT NOT NULL CHECK (source_kind IN (
+                'document', 'collection', 'saved_queue', 'study_plan', 'smart_feed', 'concept', 'tag'
+            )),
+            source_id TEXT NOT NULL,
+            source_role TEXT NOT NULL DEFAULT 'primary' CHECK (source_role IN (
+                'primary', 'supplemental', 'exploration_candidate'
+            )),
+            weight REAL NOT NULL DEFAULT 1.0 CHECK (weight > 0.0 AND weight <= 5.0),
+            added_at TEXT NOT NULL,
+            UNIQUE(goal_id, source_kind, source_id),
+            CHECK (source_kind != 'smart_feed' OR source_role = 'exploration_candidate')
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_learning_goal_sources_goal
+            ON learning_goal_sources(goal_id, source_role);
+        CREATE INDEX IF NOT EXISTS idx_learning_goal_sources_lookup
+            ON learning_goal_sources(source_kind, source_id);
+
+        CREATE TABLE IF NOT EXISTS learning_goal_milestones (
+            id TEXT PRIMARY KEY,
+            goal_id TEXT NOT NULL REFERENCES learning_goals(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            target_date TEXT,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'skipped')),
+            linked_node_id TEXT,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            completed_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_learning_goal_milestones_goal
+            ON learning_goal_milestones(goal_id, sort_order ASC);
+        "#,
+    ),
+    Migration::new(
+        "171_learning_activity_runtime",
+        r#"
+        CREATE TABLE IF NOT EXISTS learning_sessions (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL DEFAULT 'balanced',
+            goal_id TEXT NULL,
+            time_budget_minutes INTEGER NULL,
+            elapsed_active_seconds INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'completed', 'abandoned')),
+            current_item_index INTEGER NOT NULL DEFAULT 0,
+            is_local_only INTEGER NOT NULL DEFAULT 0 CHECK (is_local_only IN (0, 1)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            paused_at TEXT NULL,
+            completed_at TEXT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_learning_sessions_status_updated
+            ON learning_sessions(status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS learning_session_items (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES learning_sessions(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            activity_id TEXT NOT NULL,
+            dedupe_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            target_entity_type TEXT NOT NULL,
+            target_entity_id TEXT NOT NULL,
+            activity_json TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN (
+                'queued', 'active', 'paused', 'completed', 'skipped', 'deferred', 'skipped_unavailable'
+            )),
+            started_at TEXT NULL,
+            completed_at TEXT NULL,
+            active_seconds INTEGER NOT NULL DEFAULT 0,
+            completion_event_id TEXT NULL,
+            resume_checkpoint_json TEXT NULL,
+            UNIQUE(session_id, position)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_learning_session_items_session_pos
+            ON learning_session_items(session_id, position);
+        CREATE INDEX IF NOT EXISTS idx_learning_session_items_dedupe
+            ON learning_session_items(dedupe_key, state);
+        "#,
+    ),
+    Migration::new(
+        "172_adaptive_curricula_and_remediation",
+        r#"
+        ALTER TABLE study_plan_prerequisites
+            ADD COLUMN relationship_type TEXT NOT NULL DEFAULT 'requires'
+            CHECK (relationship_type IN (
+                'requires', 'builds_upon', 'related_to', 'example_of',
+                'contrasts_with', 'applies', 'alternative_explanation_of'
+            ));
+        ALTER TABLE study_plan_prerequisites
+            ADD COLUMN provenance TEXT NOT NULL DEFAULT 'imported'
+            CHECK (provenance IN ('manual', 'source_explicit', 'ai_inferred', 'imported'));
+        ALTER TABLE study_plan_prerequisites
+            ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0
+            CHECK (confidence >= 0.0 AND confidence <= 1.0);
+        ALTER TABLE study_plan_prerequisites
+            ADD COLUMN is_uncertain INTEGER NOT NULL DEFAULT 0 CHECK (is_uncertain IN (0, 1));
+        ALTER TABLE study_plan_prerequisites
+            ADD COLUMN evidence_anchor_json TEXT;
+        ALTER TABLE study_plan_prerequisites
+            ADD COLUMN user_override_state TEXT NOT NULL DEFAULT 'none'
+            CHECK (user_override_state IN ('none', 'bypassed', 'confirmed', 'retyped', 'rejected'));
+        ALTER TABLE study_plan_prerequisites
+            ADD COLUMN bypass_reason TEXT;
+        ALTER TABLE study_plan_prerequisites
+            ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+
+        CREATE TABLE IF NOT EXISTS curriculum_node_overrides (
+            id TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            override_kind TEXT NOT NULL CHECK (override_kind IN (
+                'manual_skip', 'manual_unskip', 'pinned_next', 'grounding_converted'
+            )),
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(plan_id, node_id, override_kind)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_curriculum_node_overrides_plan_node
+            ON curriculum_node_overrides(plan_id, node_id);
+
+        CREATE TABLE IF NOT EXISTS curriculum_grounding_checks (
+            id TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            source_document_id TEXT,
+            status TEXT NOT NULL CHECK (status IN (
+                'verified', 'reanchored', 'drifted', 'missing_source', 'converted_ungrounded'
+            )),
+            last_checked_at TEXT NOT NULL,
+            detail_json TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_curriculum_grounding_checks_plan_node
+            ON curriculum_grounding_checks(plan_id, node_id);
+
+        ALTER TABLE assessment_blueprints
+            ADD COLUMN assessment_purpose TEXT NOT NULL DEFAULT 'formative'
+            CHECK (assessment_purpose IN (
+                'diagnostic', 'formative', 'retrieval_practice', 'mastery',
+                'mock_exam', 'summative_exam', 'practical_skill', 'self_assessment'
+            ));
+        ALTER TABLE assessment_blueprint_revisions
+            ADD COLUMN assessment_purpose TEXT NOT NULL DEFAULT 'formative'
+            CHECK (assessment_purpose IN (
+                'diagnostic', 'formative', 'retrieval_practice', 'mastery',
+                'mock_exam', 'summative_exam', 'practical_skill', 'self_assessment'
+            ));
+        ALTER TABLE exam_attempts
+            ADD COLUMN assessment_purpose TEXT NOT NULL DEFAULT 'formative'
+            CHECK (assessment_purpose IN (
+                'diagnostic', 'formative', 'retrieval_practice', 'mastery',
+                'mock_exam', 'summative_exam', 'practical_skill', 'self_assessment'
+            ));
+
+        ALTER TABLE learning_evidence ADD COLUMN assessment_purpose TEXT;
+        ALTER TABLE learning_evidence
+            ADD COLUMN target_dimension TEXT
+            CHECK (target_dimension IS NULL OR target_dimension IN (
+                'exposure', 'comprehension', 'retention', 'application', 'transfer'
+            ));
+        ALTER TABLE learning_evidence ADD COLUMN invalidated_at TEXT;
+        ALTER TABLE learning_evidence
+            ADD COLUMN invalidation_reason TEXT
+            CHECK (invalidation_reason IS NULL OR invalidation_reason IN (
+                'regraded', 'manual_override', 'question_invalidated', 'source_retracted'
+            ));
+        ALTER TABLE learning_evidence ADD COLUMN superseded_by_grade_id TEXT;
+
+        CREATE INDEX IF NOT EXISTS idx_learning_evidence_concept_invalidated
+            ON learning_evidence(concept_id, invalidated_at);
+
+        ALTER TABLE learning_remediations
+            ADD COLUMN target_dimension TEXT NOT NULL DEFAULT 'comprehension'
+            CHECK (target_dimension IN (
+                'exposure', 'comprehension', 'retention', 'application', 'transfer'
+            ));
+        ALTER TABLE learning_remediations
+            ADD COLUMN modality TEXT NOT NULL DEFAULT 'guided_reading';
+        ALTER TABLE learning_remediations
+            ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_remediations
+            ADD COLUMN escalation_stage INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_remediations ADD COLUMN cooldown_until TEXT;
+        ALTER TABLE learning_remediations ADD COLUMN dismissed_at TEXT;
+        ALTER TABLE learning_remediations ADD COLUMN dismiss_reason TEXT;
+        ALTER TABLE learning_remediations ADD COLUMN rationale_deterministic TEXT;
+        "#,
+    ),
+    Migration::new(
+        "173_coach_and_motivation_systems",
+        r#"
+        CREATE TABLE IF NOT EXISTS coach_preferences (
+            id TEXT PRIMARY KEY DEFAULT 'default',
+            proactivity_level TEXT NOT NULL DEFAULT 'balanced'
+                CHECK (proactivity_level IN ('disabled', 'on_demand', 'minimal', 'balanced', 'proactive')),
+            ai_explanations_enabled INTEGER NOT NULL DEFAULT 0 CHECK (ai_explanations_enabled IN (0, 1)),
+            quiet_hours_enabled INTEGER NOT NULL DEFAULT 0 CHECK (quiet_hours_enabled IN (0, 1)),
+            quiet_hours_start TEXT,
+            quiet_hours_end TEXT,
+            disabled_signals_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS coach_recommendations (
+            id TEXT PRIMARY KEY,
+            signal_type TEXT NOT NULL,
+            dedupe_key TEXT NOT NULL,
+            severity TEXT NOT NULL CHECK (severity IN ('info', 'advisory', 'urgent')),
+            confidence REAL NOT NULL,
+            evidence_refs_json TEXT NOT NULL,
+            proposed_action_json TEXT NOT NULL,
+            deterministic_summary_json TEXT NOT NULL,
+            ai_explanation_json TEXT,
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active', 'accepted', 'dismissed', 'snoozed', 'expired')),
+            snooze_until TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_coach_recs_status_created
+            ON coach_recommendations(status, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS coach_signal_dismissals (
+            signal_type TEXT NOT NULL,
+            dedupe_key TEXT NOT NULL,
+            dismissed_at TEXT NOT NULL,
+            cooldown_until TEXT,
+            reason TEXT,
+            PRIMARY KEY (signal_type, dedupe_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS motivation_preferences (
+            id TEXT PRIMARY KEY DEFAULT 'default',
+            motivation_enabled INTEGER NOT NULL DEFAULT 1 CHECK (motivation_enabled IN (0, 1)),
+            targets_enabled INTEGER NOT NULL DEFAULT 1 CHECK (targets_enabled IN (0, 1)),
+            streaks_enabled INTEGER NOT NULL DEFAULT 1 CHECK (streaks_enabled IN (0, 1)),
+            xp_enabled INTEGER NOT NULL DEFAULT 0 CHECK (xp_enabled IN (0, 1)),
+            milestones_enabled INTEGER NOT NULL DEFAULT 1 CHECK (milestones_enabled IN (0, 1)),
+            celebrations_enabled INTEGER NOT NULL DEFAULT 0 CHECK (celebrations_enabled IN (0, 1)),
+            daily_minutes_target INTEGER NOT NULL DEFAULT 20,
+            weekly_minutes_target INTEGER NOT NULL DEFAULT 120,
+            rest_days_mask INTEGER NOT NULL DEFAULT 0,
+            streak_grace_days_per_week INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS motivation_xp_ledger (
+            id TEXT PRIMARY KEY,
+            source_event_id TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            xp_amount INTEGER NOT NULL CHECK (xp_amount >= 0),
+            category TEXT NOT NULL CHECK (category IN (
+                'reading', 'recall', 'practice', 'assessment', 'synthesis', 'consistency'
+            )),
+            awarded_at TEXT NOT NULL,
+            UNIQUE (source_event_id, rule_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_motivation_xp_awarded_at
+            ON motivation_xp_ledger(awarded_at DESC);
+
+        CREATE TABLE IF NOT EXISTS motivation_milestones (
+            id TEXT PRIMARY KEY,
+            milestone_key TEXT NOT NULL UNIQUE,
+            category TEXT NOT NULL CHECK (category IN ('consistency', 'activity', 'mastery_outcome')),
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            evidence_ref_id TEXT,
+            achieved_at TEXT NOT NULL,
+            revoked_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS reading_goals (
+            id TEXT PRIMARY KEY,
+            goal_type TEXT NOT NULL CHECK (goal_type IN ('daily_minutes', 'daily_pages', 'weekly_minutes')),
+            target_value INTEGER NOT NULL CHECK (target_value > 0),
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            modified_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS reading_goal_progress (
+            id TEXT PRIMARY KEY,
+            goal_id TEXT NOT NULL REFERENCES reading_goals(id) ON DELETE CASCADE,
+            date TEXT NOT NULL,
+            current_value REAL NOT NULL DEFAULT 0.0,
+            is_completed INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            UNIQUE (goal_id, date)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_reading_goal_progress_goal_date
+            ON reading_goal_progress(goal_id, date);
+        "#,
+    ),
+    Migration::new(
+        "174_pocket_audio_edition_sources",
+        r#"
+        CREATE TABLE IF NOT EXISTS pocket_audio_edition_sources (
+            section_id TEXT PRIMARY KEY NOT NULL
+                REFERENCES audio_edition_sections(id) ON DELETE CASCADE,
+            source_text TEXT NOT NULL
+        );
+        "#,
+    ),
+    Migration::new(
+        "175_persistent_learning_sessions_and_analytics",
+        r#"
+        -- 1. Extend learning_sessions with durable lifecycle, timing, snapshot, and outcome columns
+        ALTER TABLE learning_sessions ADD COLUMN title TEXT NOT NULL DEFAULT '';
+        ALTER TABLE learning_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'learning';
+        ALTER TABLE learning_sessions ADD COLUMN timing_policy TEXT NOT NULL DEFAULT 'guided';
+        ALTER TABLE learning_sessions ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'active'
+            CHECK (lifecycle_state IN ('planned', 'in_progress', 'paused', 'completed', 'ended_early', 'interrupted', 'abandoned'));
+        ALTER TABLE learning_sessions ADD COLUMN planned_duration_seconds INTEGER;
+        ALTER TABLE learning_sessions ADD COLUMN elapsed_wall_clock_seconds INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_sessions ADD COLUMN paused_seconds INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_sessions ADD COLUMN idle_seconds INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_sessions ADD COLUMN break_seconds INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_sessions ADD COLUMN completion_reason TEXT;
+        ALTER TABLE learning_sessions ADD COLUMN activities_completed_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_sessions ADD COLUMN activities_skipped_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_sessions ADD COLUMN study_plan_id TEXT;
+        ALTER TABLE learning_sessions ADD COLUMN config_snapshot_json TEXT NOT NULL DEFAULT '{}';
+        ALTER TABLE learning_sessions ADD COLUMN user_feedback TEXT;
+        ALTER TABLE learning_sessions ADD COLUMN started_at TEXT;
+        ALTER TABLE learning_sessions ADD COLUMN ended_at TEXT;
+
+        CREATE INDEX IF NOT EXISTS idx_learning_sessions_lifecycle_started
+            ON learning_sessions(lifecycle_state, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_learning_sessions_started_at
+            ON learning_sessions(started_at DESC);
+
+        -- 2. Extend learning_session_items with per-activity timing, outcomes, and progress snapshots
+        ALTER TABLE learning_session_items ADD COLUMN title TEXT NOT NULL DEFAULT '';
+        ALTER TABLE learning_session_items ADD COLUMN planned_seconds INTEGER;
+        ALTER TABLE learning_session_items ADD COLUMN paused_seconds INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_session_items ADD COLUMN idle_seconds INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE learning_session_items ADD COLUMN ended_at TEXT;
+        ALTER TABLE learning_session_items ADD COLUMN completion_reason TEXT;
+        ALTER TABLE learning_session_items ADD COLUMN outcomes_json TEXT NOT NULL DEFAULT '{}';
+        ALTER TABLE learning_session_items ADD COLUMN progress_before_json TEXT;
+        ALTER TABLE learning_session_items ADD COLUMN progress_after_json TEXT;
+
+        -- 3. Expand learning_events CHECK constraints to support full modality & knowledge creation ledger
+        PRAGMA foreign_keys = OFF;
+        CREATE TABLE learning_events_new (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            event_type TEXT NOT NULL CHECK (event_type IN (
+                'review_committed',
+                'review_undone',
+                'reading_progressed',
+                'reading_completed',
+                'media_progressed',
+                'media_completed',
+                'extract_created',
+                'card_created',
+                'highlight_created',
+                'annotation_created',
+                'note_created',
+                'summary_generated',
+                'guided_check_completed',
+                'practice_attempted',
+                'assessment_submitted',
+                'assessment_graded',
+                'assessment_grade_invalidated',
+                'concept_mastery_declared',
+                'goal_created',
+                'goal_updated',
+                'goal_completed',
+                'session_started',
+                'session_paused',
+                'session_resumed',
+                'session_completed',
+                'session_ended_early',
+                'focus_session_completed',
+                'activity_interval_recorded',
+                'queue_item_completed',
+                'queue_item_skipped',
+                'queue_item_deferred',
+                'study_plan_objective_completed',
+                'remediation_completed'
+            )),
+            actor TEXT NOT NULL DEFAULT 'user' CHECK (actor IN ('user', 'system', 'sync')),
+            surface TEXT NOT NULL DEFAULT 'unknown' CHECK (surface IN (
+                'review', 'scroll_mode', 'quick_review', 'zen_review', 'queue',
+                'reader', 'study_mode', 'guided_trail', 'exam', 'unified_session',
+                'knowledge_atlas', 'today_dashboard', 'video_player', 'podcast_player',
+                'audiobook_player', 'focus_timer', 'study_plan', 'adaptive_practice',
+                'language_learning', 'analytics', 'background', 'sync', 'unknown'
+            )),
+            session_id TEXT,
+            goal_id TEXT,
+            entity_kind TEXT NOT NULL CHECK (entity_kind IN (
+                'learning_item', 'extract', 'document', 'concept', 'study_plan',
+                'study_plan_node', 'assessment_attempt', 'exam_grade', 'guided_trail',
+                'learning_goal', 'learning_session', 'remediation', 'media_item',
+                'highlight', 'annotation', 'note', 'summary', 'focus_session', 'queue_item'
+            )),
+            entity_id TEXT NOT NULL,
+            document_id TEXT,
+            is_local_only INTEGER NOT NULL DEFAULT 0 CHECK (is_local_only IN (0, 1)),
+            is_ai_excluded INTEGER NOT NULL DEFAULT 0 CHECK (is_ai_excluded IN (0, 1)),
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            occurred_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            retracted_by_event_id TEXT REFERENCES learning_events_new(id) ON DELETE SET NULL
+        );
+
+        INSERT INTO learning_events_new (
+            seq, id, idempotency_key, schema_version, event_type, actor, surface,
+            session_id, goal_id, entity_kind, entity_id, document_id,
+            is_local_only, is_ai_excluded, payload_json, occurred_at, created_at, retracted_by_event_id
+        )
+        SELECT
+            seq, id, idempotency_key, schema_version, event_type, actor, surface,
+            session_id, goal_id, entity_kind, entity_id, document_id,
+            is_local_only, is_ai_excluded, payload_json, occurred_at, created_at, retracted_by_event_id
+        FROM learning_events;
+
+        DROP TABLE learning_events;
+        ALTER TABLE learning_events_new RENAME TO learning_events;
+
+        CREATE INDEX IF NOT EXISTS idx_learning_events_entity
+            ON learning_events(entity_kind, entity_id, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_learning_events_type_occurred
+            ON learning_events(event_type, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_learning_events_document
+            ON learning_events(document_id) WHERE document_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_learning_events_session
+            ON learning_events(session_id) WHERE session_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_learning_events_goal
+            ON learning_events(goal_id) WHERE goal_id IS NOT NULL;
+        PRAGMA foreign_keys = ON;
+
+        -- 4. Modality-aware active learning time intervals (overlap-safe)
+        CREATE TABLE IF NOT EXISTS learning_activity_intervals (
+            id TEXT PRIMARY KEY,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            modality TEXT NOT NULL CHECK (modality IN (
+                'flashcard_review', 'reading', 'video', 'podcast', 'audiobook',
+                'study_plan', 'exam', 'practice', 'language', 'focus', 'knowledge_creation'
+            )),
+            surface TEXT NOT NULL DEFAULT 'unknown',
+            session_id TEXT,
+            entity_kind TEXT,
+            entity_id TEXT,
+            document_id TEXT,
+            study_plan_id TEXT,
+            subject_tag TEXT,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            active_seconds INTEGER NOT NULL DEFAULT 0 CHECK (active_seconds >= 0),
+            paused_seconds INTEGER NOT NULL DEFAULT 0 CHECK (paused_seconds >= 0),
+            inactive_seconds INTEGER NOT NULL DEFAULT 0 CHECK (inactive_seconds >= 0),
+            background_seconds INTEGER NOT NULL DEFAULT 0 CHECK (background_seconds >= 0),
+            wall_clock_seconds INTEGER NOT NULL DEFAULT 0 CHECK (wall_clock_seconds >= 0),
+            content_covered_seconds INTEGER NOT NULL DEFAULT 0 CHECK (content_covered_seconds >= 0),
+            playback_rate REAL NOT NULL DEFAULT 1.0 CHECK (playback_rate > 0.0),
+            is_background INTEGER NOT NULL DEFAULT 0 CHECK (is_background IN (0, 1)),
+            is_local_only INTEGER NOT NULL DEFAULT 0 CHECK (is_local_only IN (0, 1)),
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_learning_intervals_time_range
+            ON learning_activity_intervals(started_at, ended_at);
+        CREATE INDEX IF NOT EXISTS idx_learning_intervals_session
+            ON learning_activity_intervals(session_id) WHERE session_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_learning_intervals_modality_time
+            ON learning_activity_intervals(modality, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_learning_intervals_document
+            ON learning_activity_intervals(document_id) WHERE document_id IS NOT NULL;
+
+        -- 5. Rebuildable incremental daily analytics aggregates
+        CREATE TABLE IF NOT EXISTS analytics_daily_aggregates (
+            date_utc TEXT NOT NULL,
+            mode_scope TEXT NOT NULL CHECK (mode_scope IN ('all', 'guided', 'independent')),
+            modality TEXT NOT NULL,
+            active_seconds INTEGER NOT NULL DEFAULT 0,
+            background_seconds INTEGER NOT NULL DEFAULT 0,
+            content_covered_seconds INTEGER NOT NULL DEFAULT 0,
+            reviews_count INTEGER NOT NULL DEFAULT 0,
+            correct_reviews_count INTEGER NOT NULL DEFAULT 0,
+            lapses_count INTEGER NOT NULL DEFAULT 0,
+            new_cards_count INTEGER NOT NULL DEFAULT 0,
+            sessions_started INTEGER NOT NULL DEFAULT 0,
+            sessions_completed INTEGER NOT NULL DEFAULT 0,
+            extracts_created INTEGER NOT NULL DEFAULT 0,
+            cards_created INTEGER NOT NULL DEFAULT 0,
+            notes_created INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (date_utc, mode_scope, modality)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_analytics_daily_date_scope
+            ON analytics_daily_aggregates(date_utc DESC, mode_scope);
+
+        -- 6. Versioned learning goal targets for historical attainment accuracy
+        CREATE TABLE IF NOT EXISTS learning_goal_target_versions (
+            id TEXT PRIMARY KEY,
+            goal_metric TEXT NOT NULL CHECK (goal_metric IN (
+                'active_minutes', 'flashcards_reviewed', 'reading_minutes',
+                'study_plan_objectives', 'sessions_completed'
+            )),
+            cadence TEXT NOT NULL CHECK (cadence IN ('daily', 'weekly')),
+            target_value INTEGER NOT NULL CHECK (target_value > 0),
+            rest_days_mask INTEGER NOT NULL DEFAULT 0,
+            effective_from TEXT NOT NULL,
+            effective_to TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_goal_target_versions_lookup
+            ON learning_goal_target_versions(goal_metric, cadence, effective_from DESC);
+
+        -- 7. Learning insights dismissals & analytics privacy preferences
+        CREATE TABLE IF NOT EXISTS learning_insight_dismissals (
+            dedupe_key TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            dismissed_at TEXT NOT NULL,
+            reason TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS learning_insight_preferences (
+            id TEXT PRIMARY KEY DEFAULT 'default',
+            disabled_categories_json TEXT NOT NULL DEFAULT '[]',
+            sleep_correlation_opt_in INTEGER NOT NULL DEFAULT 0 CHECK (sleep_correlation_opt_in IN (0, 1)),
+            analytics_retention_days INTEGER,
+            updated_at TEXT NOT NULL
+        );
+        "#,
+    ),
+    Migration::new(
+        "176_add_visual_diagram_artifacts",
+        r#"
+        CREATE TABLE IF NOT EXISTS visual_diagram_artifacts (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT,
+            message_id TEXT,
+            schema_version INTEGER NOT NULL DEFAULT 2,
+            title TEXT NOT NULL,
+            description TEXT,
+            kind TEXT NOT NULL,
+            provenance_json TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            sanitized_svg TEXT NOT NULL,
+            dimensions_json TEXT NOT NULL,
+            validation_json TEXT NOT NULL,
+            model_json TEXT,
+            revisions_json TEXT NOT NULL DEFAULT '[]',
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            deleted_at_ms INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_visual_artifacts_conversation
+            ON visual_diagram_artifacts(conversation_id, created_at_ms DESC)
+            WHERE deleted_at_ms IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_visual_artifacts_message
+            ON visual_diagram_artifacts(message_id)
+            WHERE deleted_at_ms IS NULL;
+        "#,
+    ),
+    Migration::new(
+        "177_reading_continuation",
+        include_str!("reading_continuation.sql"),
+    ),
+    Migration::new(
+        "178_reading_migration_staging",
+        include_str!("reading_migration_staging.sql"),
+    ),
+    Migration::new(
+        "179_reading_legacy_fence",
+        include_str!("reading_legacy_fence.sql"),
+    ),
+    Migration::new(
+        "180_reading_activation",
+        "CREATE TABLE reading_consumed_invites (
+            owner TEXT NOT NULL REFERENCES reading_owners(owner),
+            token TEXT NOT NULL,
+            PRIMARY KEY(owner,token)
+        );",
+    ),
 ];
 
 /// Get the migrations directory path
@@ -9012,5 +10496,239 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(chunk_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn migration_152_mirage_visual_search_fts_triggers() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        run_migrations(&pool)
+            .await
+            .expect("migrations must apply cleanly");
+
+        sqlx::query(
+            "INSERT INTO image_assets (id, mime_type, file_name, content, byte_size, sha256, width, height, created_at, updated_at)
+             VALUES ('img-vis-1', 'image/png', 'circuit.png', X'89504E47', 4, 'sha-vis-1', 100, 100, '2026-11-16T00:00:00Z', '2026-11-16T00:00:00Z')"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO image_visual_metadata (asset_id, scene_description, objects_text, objects_json, ocr_text, tags_json, relations_json, raw_json, indexed_at)
+             VALUES ('img-vis-1', 'A red circuit diagram on white paper', 'red circuit diagram', '[]', 'Vout = Vin * R2 / (R1 + R2)', '[\"red circuit diagram\", \"schematic\"]', '[]', '{}', '2026-11-16T00:00:00Z')"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (hits,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM image_visual_search_fts WHERE image_visual_search_fts MATCH 'circuit AND diagram'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(hits, 1);
+    }
+
+    #[tokio::test]
+    async fn migration_155_rss_smart_feeds() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        run_migrations(&pool)
+            .await
+            .expect("migrations must apply cleanly");
+
+        sqlx::query(
+            "INSERT INTO rss_feeds (id, url, title, date_added)
+             VALUES ('feed-sf-1', 'https://example.com/rss.xml', 'Example Feed', '2026-11-20T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO rss_articles (id, feed_id, url, title, date_added)
+             VALUES ('art-sf-1', 'feed-sf-1', 'https://example.com/post/1', 'Reasoning Model Released', '2026-11-20T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO rss_smart_feeds (id, name, description, created_at, updated_at)
+             VALUES ('sf-1', 'AI News', 'Model releases and inference research', '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO rss_smart_feed_matches (smart_feed_id, article_id, decision, relevance_score, ranking_score, evaluated_at)
+             VALUES ('sf-1', 'art-sf-1', 'INCLUDE', 0.91, 0.88, '2026-11-20T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO rss_smart_feed_feedback (id, smart_feed_id, article_id, feedback_type, previous_decision, created_at)
+             VALUES ('fb-1', 'sf-1', 'art-sf-1', 'SHOULD_INCLUDE', 'UNCERTAIN', '2026-11-20T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO rss_smart_feed_embeddings (smart_feed_id, role, definition_revision, provider, model, dimension, embedding, updated_at)
+             VALUES ('sf-1', 'positive', 1, 'mock', 'mock-8', 2, X'0000803F00000000', '2026-11-20T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Invalid decision must fail CHECK constraint
+        let bad_decision = sqlx::query(
+            "INSERT INTO rss_smart_feed_matches (smart_feed_id, article_id, decision, evaluated_at)
+             VALUES ('sf-1', 'art-sf-1', 'INVALID', '2026-11-20T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(bad_decision.is_err());
+
+        // Deleting Smart Feed cascades derived tables while preserving rss_articles
+        sqlx::query("DELETE FROM rss_smart_feeds WHERE id = 'sf-1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (matches_left,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM rss_smart_feed_matches WHERE smart_feed_id = 'sf-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let (feedback_left,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM rss_smart_feed_feedback WHERE smart_feed_id = 'sf-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let (emb_left,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM rss_smart_feed_embeddings WHERE smart_feed_id = 'sf-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let (articles_left,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM rss_articles WHERE id = 'art-sf-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        assert_eq!(matches_left, 0);
+        assert_eq!(feedback_left, 0);
+        assert_eq!(emb_left, 0);
+        assert_eq!(articles_left, 1, "Deleting a Smart Feed must NEVER delete underlying rss_articles");
+
+        let fk_violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(fk_violations.is_empty(), "FK check failed: {:?}", fk_violations);
+    }
+
+    #[tokio::test]
+    async fn migrations_171_172_173_apply_cleanly_and_enforce_constraints() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        run_migrations(&pool).await.expect("initial migrations must apply cleanly");
+        // Idempotent second run
+        run_migrations(&pool).await.expect("re-running migrations must be idempotent");
+
+        // 171: learning_sessions + learning_session_items
+        sqlx::query(
+            "INSERT INTO learning_sessions (id, profile_id, status, created_at, updated_at)
+             VALUES ('sess-1', 'balanced', 'active', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO learning_session_items (
+                id, session_id, position, activity_id, dedupe_key, kind,
+                target_entity_type, target_entity_id, activity_json, state
+             ) VALUES (
+                'item-1', 'sess-1', 0, 'act-1', 'srs:card-1:0', 'srs_review',
+                'learning_item', 'card-1', '{}', 'queued'
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let bad_session_status = sqlx::query(
+            "INSERT INTO learning_sessions (id, status, created_at, updated_at)
+             VALUES ('sess-bad', 'invalid', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(bad_session_status.is_err());
+
+        // 172: curriculum_node_overrides + curriculum_grounding_checks + assessment_purpose
+        sqlx::query(
+            "INSERT INTO curriculum_node_overrides (id, plan_id, node_id, override_kind, created_at, updated_at)
+             VALUES ('ovr-1', 'plan-1', 'node-1', 'manual_skip', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO curriculum_grounding_checks (id, plan_id, node_id, status, last_checked_at)
+             VALUES ('chk-1', 'plan-1', 'node-1', 'verified', '2026-11-28T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 173: coach & motivation systems + idempotent XP ledger
+        sqlx::query(
+            "INSERT INTO coach_preferences (id, updated_at) VALUES ('default', '2026-11-28T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO motivation_xp_ledger (id, source_event_id, rule_id, xp_amount, category, awarded_at)
+             VALUES ('xp-1', 'evt-1', 'review_committed', 10, 'recall', '2026-11-28T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let dup_xp = sqlx::query(
+            "INSERT INTO motivation_xp_ledger (id, source_event_id, rule_id, xp_amount, category, awarded_at)
+             VALUES ('xp-2', 'evt-1', 'review_committed', 10, 'recall', '2026-11-28T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(dup_xp.is_err(), "UNIQUE(source_event_id, rule_id) must reject duplicate XP");
+
+        let fk_violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(fk_violations.is_empty(), "FK check failed: {:?}", fk_violations);
     }
 }

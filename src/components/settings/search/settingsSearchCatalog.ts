@@ -1,3 +1,5 @@
+import { permitsDistribution } from "../../../lib/distributionPolicy";
+import { SESSION_FOCUS_PROFILES } from "../../../lib/daqe/orchestrator";
 /**
  * Settings search catalog (change: improve-settings-search).
  *
@@ -36,9 +38,11 @@ export type SettingsSearchKind = "setting" | "group" | "section";
 
 export type SettingsSearchAvailabilityId =
   | "always"
+  | "account-maintenance"
   | "cloud"
   | "desktop"
   | "mobile"
+  | "native"
   | "app-updater"
   | "browser-extension"
   | "notebooklm"
@@ -52,6 +56,7 @@ export type SettingsSearchAvailabilityId =
   | "tts-system"
   | "tts-language"
   | "tts-speed"
+  | "tts-pocket"
   | "tts-presets";
 
 export interface SettingsSearchEntry {
@@ -92,6 +97,7 @@ export const lit = (text: string): SettingsSearchCopy => ({ text });
 /* ------------------------------------------------------------------------- */
 
 export interface SettingsSearchAvailabilitySnapshot {
+  readonly existingAccount?: boolean;
   readonly cloudAvailable: boolean;
   readonly platform: AppPlatform;
   readonly appUpdaterAvailable: boolean;
@@ -106,6 +112,7 @@ export interface SettingsSearchAvailabilitySnapshot {
 }
 
 export interface SettingsSearchFeatureState {
+  existingAccount?: boolean;
   companionEnabled?: boolean;
   fsrsEnabled?: boolean;
   daqeEnabled?: boolean;
@@ -117,6 +124,7 @@ export function createSettingsSearchAvailabilitySnapshot(
   features: SettingsSearchFeatureState = {},
 ): SettingsSearchAvailabilitySnapshot {
   return {
+    existingAccount: features.existingAccount,
     cloudAvailable: isPlethoraCloudAvailable(),
     platform: resolveCurrentAppPlatform(),
     appUpdaterAvailable: isPlatformCapabilityAvailable("app_updater"),
@@ -136,11 +144,16 @@ export function isSettingsSearchEntryAvailable(
   entry: SettingsSearchEntry,
   snapshot: SettingsSearchAvailabilitySnapshot,
 ): boolean {
+  if (entry.id === "ai.mcp" && !permitsDistribution("localMcp") && !permitsDistribution("remoteMcp")) return false;
   switch (entry.availability ?? "always") {
     case "always":
       return true;
+    case "account-maintenance":
+      return snapshot.cloudAvailable || snapshot.existingAccount === true;
     case "cloud":
       return snapshot.cloudAvailable;
+    case "native":
+      return snapshot.platform !== "web";
     case "desktop":
       return snapshot.platform === "desktop";
     case "mobile":
@@ -171,6 +184,8 @@ export function isSettingsSearchEntryAvailable(
       return !["groq", "system", "pocket", "android"].includes(snapshot.ttsProvider);
     case "tts-speed":
       return snapshot.ttsProvider === "pocket";
+    case "tts-pocket":
+      return snapshot.platform === "desktop" && snapshot.ttsProvider === "pocket";
     case "tts-presets":
       return !["groq", "system"].includes(snapshot.ttsProvider);
     default:
@@ -300,6 +315,7 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [k("settings.searchAlias.vibration"), lit("haptic feedback"), lit("vibrate")],
     keywords: ["vibration", "haptics", "feedback", "vibrate"],
     targetId: "general.haptics",
+    availability: "mobile",
   },
   {
     id: "general.hapticsEnabled",
@@ -311,6 +327,7 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [k("settings.searchAlias.vibration"), lit("vibrate on tap"), lit("haptic feedback")],
     keywords: ["vibration", "haptics", "feedback"],
     targetId: "general.hapticsEnabled",
+    availability: "mobile",
   },
   {
     id: "general.hapticsIntensity",
@@ -322,6 +339,7 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [lit("vibration strength"), lit("haptic strength")],
     keywords: ["intensity", "strength", "haptics", "vibration"],
     targetId: "general.hapticsIntensity",
+    availability: "mobile",
   },
   {
     id: "general.data",
@@ -364,6 +382,50 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [k("settings.searchAlias.darkMode"), lit("light mode"), lit("color scheme"), lit("colors")],
     keywords: ["theme", "dark", "light", "color", "appearance"],
     targetId: "appearance.theme",
+  },
+  {
+    id: "appearance.performanceGovernor",
+    kind: "setting",
+    section: SettingsTab.Appearance,
+    label: lit("Animation Quality Governor"),
+    description: lit("Control frame rate, render scale, and battery impact for animated themes."),
+    groupPath: [k("settings.theme")],
+    aliases: [lit("performance governor"), lit("fps"), lit("battery saver"), lit("theme quality")],
+    keywords: ["performance", "governor", "fps", "battery", "quality", "animation"],
+    targetId: "appearance.performanceGovernor",
+  },
+  {
+    id: "appearance.backdropBlur",
+    kind: "setting",
+    section: SettingsTab.Appearance,
+    label: lit("Theme Backdrop Blur"),
+    description: lit("Enable translucent glass blur where supported; disable for crisp opaque surfaces or lower GPU use."),
+    groupPath: [k("settings.theme")],
+    aliases: [lit("glass blur"), lit("backdrop filter"), lit("transparency")],
+    keywords: ["blur", "glass", "transparency", "gpu"],
+    targetId: "appearance.backdropBlur",
+  },
+  {
+    id: "appearance.ambientSoundscape",
+    kind: "setting",
+    section: SettingsTab.Appearance,
+    label: lit("Ambient Theme Soundscapes"),
+    description: lit("Optional local soundscapes (off by default; automatically ducks during TTS and media playback)."),
+    groupPath: [k("settings.theme")],
+    aliases: [lit("soundscape"), lit("ambient audio"), lit("rain"), lit("fireplace")],
+    keywords: ["soundscape", "ambient", "audio", "sound"],
+    targetId: "appearance.ambientSoundscape",
+  },
+  {
+    id: "appearance.imageThemeAnimation",
+    kind: "setting",
+    section: SettingsTab.Appearance,
+    label: k("theme.playAnimation"),
+    description: k("theme.imageAnimationControlHint"),
+    groupPath: [k("settings.theme")],
+    aliases: [lit("GIF animation"), lit("animated GIF"), lit("image backdrop movement"), lit("animated image"), lit("still backdrop")],
+    keywords: ["image", "GIF", "animation", "motion", "backdrop"],
+    targetId: "appearance.imageThemeAnimation",
   },
   {
     id: "appearance.eink",
@@ -623,6 +685,7 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [k("settings.searchAlias.volumeButtons"), lit("volume keys"), lit("hardware buttons")],
     keywords: ["volume", "rocker", "buttons", "scroll"],
     targetId: "appearance.volumeRocker",
+    availability: "mobile",
   },
   {
     id: "appearance.compactMode",
@@ -865,6 +928,45 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
 
   /* ── Learning ────────────────────────────────────────────────────────── */
   {
+    id: "learning.guidedSession",
+    kind: "group",
+    section: SettingsTab.Learning,
+    label: k("guidedSession.settings"),
+    aliases: [lit("start learning defaults")],
+    keywords: ["guided", "session", "learning"],
+    targetId: "learning.guidedSession",
+  },
+  {
+    id: "learning.guidedSession.budget",
+    kind: "setting",
+    section: SettingsTab.Learning,
+    label: k("guidedSession.defaultBudget"),
+    groupPath: [k("guidedSession.settings")],
+    aliases: [lit("session duration"), lit("start learning time budget")],
+    keywords: ["guided", "duration", "budget", "time"],
+    targetId: "learning.guidedSession.budget",
+  },
+  {
+    id: "learning.guidedSession.inactivity",
+    kind: "setting",
+    section: SettingsTab.Learning,
+    label: k("guidedSession.inactivity"),
+    groupPath: [k("guidedSession.settings")],
+    aliases: [lit("idle timer"), lit("inactivity threshold")],
+    keywords: ["guided", "reading", "review", "inactivity", "idle"],
+    targetId: "learning.guidedSession.inactivity",
+  },
+  ...SESSION_FOCUS_PROFILES.map(profile => ({
+    id: `learning.guidedSession.policy.${profile}`,
+    kind: "setting" as const,
+    section: SettingsTab.Learning,
+    label: k(`guidedSession.profile.${profile}`),
+    groupPath: [k("guidedSession.settings"), k("guidedSession.policy")],
+    aliases: [lit(`${profile.replaceAll("_", " ")} timing policy`)],
+    keywords: ["guided", "flexible", "strict", "timing", "policy"],
+    targetId: `learning.guidedSession.policy.${profile}`,
+  })),
+  {
     id: "learning.algorithm",
     kind: "group",
     section: SettingsTab.Learning,
@@ -949,6 +1051,48 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     keywords: ["postpone", "reviews", "skip"],
     targetId: "learning.postpone",
   },
+  {
+    id: "learning.studyMode",
+    kind: "group",
+    section: SettingsTab.Learning,
+    label: lit("Study Mode"),
+    description: lit("Optional AI-augmented learning mode, personalization, caching, and local-only preferences"),
+    aliases: [lit("study mode"), lit("ai study"), lit("personalization")],
+    keywords: ["study", "mode", "learn", "personalization", "formative", "efficacy"],
+    targetId: "learning.studyMode",
+  },
+  {
+    id: "learning.coach",
+    kind: "group",
+    section: SettingsTab.Learning,
+    label: lit("Personal Learning Coach"),
+    description: lit("Control how proactively the learning coach surfaces study suggestions and optional motivation cues"),
+    aliases: [lit("learning coach"), lit("coach settings"), lit("study coach")],
+    keywords: ["coach", "proactivity", "motivation", "suggestions", "guidance"],
+    targetId: "learning.coach",
+  },
+  {
+    id: "learning.coachProactivity",
+    kind: "setting",
+    section: SettingsTab.Learning,
+    label: lit("Coach proactivity"),
+    description: lit("Controls how often the coach offers next-step suggestions"),
+    groupPath: [lit("Personal Learning Coach")],
+    aliases: [lit("coach frequency"), lit("proactive nudges"), lit("study suggestions")],
+    keywords: ["coach", "proactivity", "nudges", "gentle", "balanced", "off"],
+    targetId: "learning.coachProactivity",
+  },
+  {
+    id: "learning.optionalMotivation",
+    kind: "setting",
+    section: SettingsTab.Learning,
+    label: lit("Optional motivation cues"),
+    description: lit("Show low-pressure progress reflections and consistency milestones"),
+    groupPath: [lit("Personal Learning Coach")],
+    aliases: [lit("motivation"), lit("milestones"), lit("progress reflections")],
+    keywords: ["motivation", "milestones", "reflections", "cues", "optional"],
+    targetId: "learning.optionalMotivation",
+  },
 
   /* ── Smart Queues ────────────────────────────────────────────────────── */
   {
@@ -982,6 +1126,16 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     targetId: "smartQueue.ranking",
   },
   {
+    id: "smartQueue.decisionModel",
+    kind: "group",
+    section: SettingsTab.SmartQueue,
+    label: k("daqeModel.title"),
+    description: k("daqeModel.scopeNote"),
+    aliases: [lit("laya"), lit("auto-launch laya"), lit("smart feeds model"), lit("decision model")],
+    keywords: ["decision model", "laya", "auto-launch", "autostart", "jev", "clef", "openrouter", "openai", "gemini", "smart feeds", "download model"],
+    targetId: "smartQueue.decisionModel",
+  },
+  {
     id: "smartQueue.autoRefresh",
     kind: "setting",
     section: SettingsTab.SmartQueue,
@@ -1001,6 +1155,16 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [lit("refresh frequency")],
     keywords: ["refresh", "interval", "minutes"],
     targetId: "smartQueue.refreshInterval",
+  },
+  {
+    id: "smartQueue.wheelNavigation",
+    kind: "setting",
+    section: SettingsTab.SmartQueue,
+    label: lit("Mouse-wheel item navigation"),
+    description: lit("Advance to the next or previous item when scrolling past content boundaries in Scroll Mode"),
+    aliases: [lit("scroll mode wheel"), lit("disable mouse wheel navigation"), lit("scroll advance")],
+    keywords: ["scroll", "wheel", "mouse", "navigation", "scroll mode"],
+    targetId: "smartQueue.wheelNavigation",
   },
 
   /* ── Documents ───────────────────────────────────────────────────────── */
@@ -1233,6 +1397,16 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     targetId: "ai.providers",
   },
   {
+    id: "ai.subscriptions",
+    kind: "group",
+    section: SettingsTab.AI,
+    label: lit("AI subscriptions"),
+    aliases: [lit("agy"), lit("Google AI plan"), lit("subscription diagrams"), lit("ChatGPT Plus"), lit("GitHub Copilot")],
+    keywords: ["ai", "google", "antigravity", "diagram", "subscription", "chatgpt", "copilot"],
+    targetId: "ai.subscriptions",
+    availability: "desktop",
+  },
+  {
     id: "ai.onDevice",
     kind: "group",
     section: SettingsTab.AI,
@@ -1324,6 +1498,16 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [lit("image occlusion"), lit("diagram labels")],
     keywords: ["occlusion", "image", "diagram"],
     targetId: "ai.occlusion",
+  },
+  {
+    id: "ai.mirageVision",
+    kind: "setting",
+    section: SettingsTab.AI,
+    label: lit("Mirage Vision Engine (Local)"),
+    groupPath: [lit("AI Learning System Features")],
+    aliases: [lit("mirage"), lit("cactus vision"), lit("local ocr")],
+    keywords: ["mirage", "cactus", "vision", "ocr", "polygon", "occlusion"],
+    targetId: "ai.mirageVision",
   },
   {
     id: "ai.semanticIndex",
@@ -1628,6 +1812,7 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [lit("battery saver podcast"), lit("charge only transcription"), lit("mobile energy")],
     keywords: ["podcast", "battery", "charging", "mobile", "energy", "defer"],
     targetId: "settings.podcast.mobile_charging_only",
+    availability: "mobile",
   },
   {
     id: "settings.podcast.min_ad_duration",
@@ -1638,6 +1823,26 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [lit("ad duration threshold"), lit("short ad filter")],
     keywords: ["podcast", "duration", "threshold", "ad", "minimum"],
     targetId: "settings.podcast.min_ad_duration",
+  },
+  {
+    id: "settings.podcast.show_skip_notifications",
+    kind: "setting",
+    section: SettingsTab.AudioTranscription,
+    label: lit("Show Skip Notifications"),
+    description: lit("Display a floating toast with an Undo button when a podcast ad is skipped"),
+    aliases: [lit("ad skip toast"), lit("skip notification")],
+    keywords: ["podcast", "skip", "toast", "notification", "undo", "ad"],
+    targetId: "settings.podcast.show_skip_notifications",
+  },
+  {
+    id: "settings.podcast.boundary_snap_window",
+    kind: "setting",
+    section: SettingsTab.AudioTranscription,
+    label: lit("Boundary Snap Window"),
+    description: lit("Adjust silence search tolerance around detected podcast ad cue points"),
+    aliases: [lit("silence snap window"), lit("ad boundary tolerance")],
+    keywords: ["podcast", "boundary", "snap", "silence", "window", "ad"],
+    targetId: "settings.podcast.boundary_snap_window",
   },
 
   /* ── Media & Playback ────────────────────────────────────────────────── */
@@ -1745,6 +1950,66 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     availability: "tts-speed",
   },
   {
+    id: "tts.pocketLanguage",
+    kind: "setting",
+    section: SettingsTab.TTS,
+    label: k("settings.ttsPocketLanguage"),
+    aliases: [lit("pocket language"), lit("document language")],
+    keywords: ["pocket", "language", "tts", "voice"],
+    targetId: "tts.pocketLanguage",
+    availability: "tts-pocket",
+  },
+  {
+    id: "tts.pocketQuality",
+    kind: "setting",
+    section: SettingsTab.TTS,
+    label: k("settings.ttsPocketQuality"),
+    aliases: [lit("pocket quality"), lit("model quality")],
+    keywords: ["pocket", "quality", "balanced", "fast", "full"],
+    targetId: "tts.pocketQuality",
+    availability: "tts-pocket",
+  },
+  {
+    id: "tts.pocketModel",
+    kind: "setting",
+    section: SettingsTab.TTS,
+    label: k("settings.ttsPocketModel"),
+    aliases: [lit("pocket model"), lit("pocket tts model")],
+    keywords: ["pocket", "model", "tts", "weights"],
+    targetId: "tts.pocketModel",
+    availability: "tts-pocket",
+  },
+  {
+    id: "tts.pocketStorage",
+    kind: "group",
+    section: SettingsTab.TTS,
+    label: k("settings.ttsPocketStorage"),
+    aliases: [lit("pocket storage"), lit("download pocket model")],
+    keywords: ["pocket", "storage", "download", "disk", "remove"],
+    targetId: "tts.pocketStorage",
+    availability: "tts-pocket",
+  },
+  {
+    id: "tts.pocketInference",
+    kind: "group",
+    section: SettingsTab.TTS,
+    label: k("settings.ttsPocketInference"),
+    aliases: [lit("pocket inference"), lit("quantization"), lit("threads")],
+    keywords: ["pocket", "inference", "quantization", "int8", "threads"],
+    targetId: "tts.pocketInference",
+    availability: "tts-pocket",
+  },
+  {
+    id: "tts.pocketCustomVoices",
+    kind: "group",
+    section: SettingsTab.TTS,
+    label: k("settings.ttsPocketCustomVoices"),
+    aliases: [lit("pocket custom voices"), lit("pocket voice cloning")],
+    keywords: ["pocket", "voice", "clone", "import", "custom"],
+    targetId: "tts.pocketCustomVoices",
+    availability: "tts-pocket",
+  },
+  {
     id: "tts.voiceProfiles",
     kind: "group",
     section: SettingsTab.TTS,
@@ -1785,6 +2050,16 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     targetId: "tts.androidModels",
     availability: "android",
   },
+  {
+    id: "tts.handsFreeStudy",
+    kind: "group",
+    section: SettingsTab.TTS,
+    label: lit("Hands-Free Study Mode"),
+    description: lit("Capture extracts and bookmarks with headphone controls while listening"),
+    aliases: [lit("hands free study"), lit("headphone capture")],
+    keywords: ["hands-free", "study", "headphone", "audio", "capture"],
+    targetId: "tts.handsFreeStudy",
+  },
 
   /* ── Embeddings ──────────────────────────────────────────────────────── */
   {
@@ -1809,6 +2084,83 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   },
 
   /* ── Integrations ────────────────────────────────────────────────────── */
+  {
+    id: "integrations.health.local",
+    kind: "group",
+    section: SettingsTab.Integrations,
+    label: lit("Local sleep data"),
+    groupPath: [k("health.wearables")],
+    keywords: ["log", "sleep", "manual", "sleep", "csv", "json", "apple", "import"],
+    targetId: "integrations.health.local",
+    revealTargetId: "integrations.reveal.health",
+    availability: "native",
+  },
+  {
+    id: "integrations.health.providers",
+    kind: "group",
+    section: SettingsTab.Integrations,
+    label: lit("Wearable connections"),
+    groupPath: [k("health.wearables")],
+    keywords: ["health", "wearables", "connect", "apple", "watch", "oura", "whoop", "fitbit", "android"],
+    targetId: "integrations.health.providers",
+    revealTargetId: "integrations.reveal.health",
+    availability: "native",
+  },
+  {
+    id: "integrations.health.priority",
+    kind: "group",
+    section: SettingsTab.Integrations,
+    label: lit("Sleep source priority"),
+    groupPath: [k("health.wearables")],
+    keywords: ["sleep", "priority", "wearable", "overlap", "source", "order"],
+    targetId: "integrations.health.priority",
+    revealTargetId: "integrations.reveal.health",
+    availability: "native",
+  },
+  {
+    id: "integrations.health.transfer",
+    kind: "group",
+    section: SettingsTab.Integrations,
+    label: lit("Health file transfer"),
+    groupPath: [k("health.wearables")],
+    keywords: ["export", "encrypted", "bundle", "health", "backup", "passphrase"],
+    targetId: "integrations.health.transfer",
+    revealTargetId: "integrations.reveal.health",
+    availability: "native",
+  },
+  {
+    id: "integrations.health.privacy",
+    kind: "group",
+    section: SettingsTab.Integrations,
+    label: lit("Health privacy and deletion"),
+    groupPath: [k("health.wearables")],
+    keywords: ["delete", "wipe", "consent", "history", "health", "privacy"],
+    targetId: "integrations.health.privacy",
+    revealTargetId: "integrations.reveal.health",
+    availability: "native",
+  },
+  {
+    id: "integrations.health.import_history",
+    kind: "group",
+    section: SettingsTab.Integrations,
+    label: lit("Wearable import history"),
+    groupPath: [k("health.wearables")],
+    keywords: ["import", "history", "batch", "garmin", "oura", "whoop", "fitbit", "apple health"],
+    targetId: "integrations.health.import_history",
+    revealTargetId: "integrations.reveal.health",
+    availability: "native",
+  },
+  {
+    id: "integrations.health.watched_folders",
+    kind: "group",
+    section: SettingsTab.Integrations,
+    label: lit("Watched local export folders"),
+    groupPath: [k("health.wearables")],
+    keywords: ["folder", "watch", "recurring", "auto import", "wearable"],
+    targetId: "integrations.health.watched_folders",
+    revealTargetId: "integrations.reveal.health",
+    availability: "native",
+  },
   {
     id: "integrations.obsidian",
     kind: "group",
@@ -1859,37 +2211,6 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     keywords: ["youtube", "playlist", "interval", "priority", "consecutive", "defaults"],
     targetId: "integrations.youtubePlaylist.defaults",
     revealTargetId: "integrations.reveal.youtube",
-  },
-  {
-    id: "integrations.youtubeCookies",
-    kind: "group",
-    section: SettingsTab.Integrations,
-    label: k("integrations.youtubeAuthCookies"),
-    aliases: [lit("youtube login"), lit("cookies")],
-    keywords: ["youtube", "cookies", "auth"],
-    targetId: "integrations.youtubeCookies",
-    revealTargetId: "integrations.reveal.youtube-cookies",
-  },
-  {
-    id: "integrations.youtubeCookieFile",
-    kind: "setting",
-    section: SettingsTab.Integrations,
-    label: lit("YouTube Cookie File"),
-    description: lit("Path to a custom cookies.txt file for yt-dlp authentication"),
-    aliases: [lit("youtube cookies.txt"), lit("cookies file"), lit("yt-dlp cookies")],
-    keywords: ["youtube", "cookies", "cookies.txt", "file", "yt-dlp", "authentication"],
-    targetId: "setting-youtube-cookie-file",
-    revealTargetId: "integrations.reveal.youtube-cookies",
-  },
-  {
-    id: "integrations.youtubeTranscripts",
-    kind: "group",
-    section: SettingsTab.Integrations,
-    label: k("integrations.youtubeTranscripts"),
-    aliases: [lit("transcript server"), lit("youtube transcripts")],
-    keywords: ["youtube", "transcript", "server"],
-    targetId: "integrations.youtubeTranscripts",
-    revealTargetId: "integrations.reveal.youtube-transcript",
   },
   {
     id: "integrations.notebooklm",
@@ -2034,7 +2355,7 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [lit("export cloud data"), lit("download account data")],
     keywords: ["export", "account", "cloud", "data"],
     targetId: "privacy.exportCloudData",
-    availability: "cloud",
+    availability: "account-maintenance",
   },
   {
     id: "privacy.deleteAccount",
@@ -2044,7 +2365,63 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     aliases: [lit("delete account"), lit("erase cloud data")],
     keywords: ["delete", "account", "erase", "cloud"],
     targetId: "privacy.deleteAccount",
-    availability: "cloud",
+    availability: "account-maintenance",
+  },
+
+  /* ── Diagnostics ────────────────────────────────────────────────────── */
+  {
+    id: "diagnostics.health",
+    kind: "group",
+    section: SettingsTab.Diagnostics,
+    label: lit("Application health"),
+    aliases: [lit("responsiveness"), lit("hang detection"), lit("memory usage")],
+    keywords: ["health", "frontend", "backend", "responsiveness", "memory", "tasks"],
+    targetId: "diagnostics.health",
+  },
+  {
+    id: "diagnostics.logging",
+    kind: "group",
+    section: SettingsTab.Diagnostics,
+    label: lit("Diagnostic logging"),
+    aliases: [lit("log level"), lit("diagnostics mode")],
+    keywords: ["logging", "mode", "standard", "enhanced", "investigation", "level"],
+    targetId: "diagnostics.logging",
+  },
+  {
+    id: "diagnostics.investigation",
+    kind: "group",
+    section: SettingsTab.Diagnostics,
+    label: lit("Diagnostic investigation"),
+    aliases: [lit("start investigation"), lit("video playback investigation")],
+    keywords: ["investigation", "preset", "reproduce", "freeze", "video", "audio"],
+    targetId: "diagnostics.investigation",
+  },
+  {
+    id: "diagnostics.tools",
+    kind: "group",
+    section: SettingsTab.Diagnostics,
+    label: lit("Diagnostic tools"),
+    aliases: [lit("live logs"), lit("performance monitor"), lit("incident history")],
+    keywords: ["logs", "performance", "dashboard", "incidents", "system info"],
+    targetId: "diagnostics.tools",
+  },
+  {
+    id: "diagnostics.storage",
+    kind: "group",
+    section: SettingsTab.Diagnostics,
+    label: lit("Diagnostic storage"),
+    aliases: [lit("log retention"), lit("clear diagnostics")],
+    keywords: ["storage", "retention", "directory", "clear"],
+    targetId: "diagnostics.storage",
+  },
+  {
+    id: "diagnostics.support",
+    kind: "group",
+    section: SettingsTab.Diagnostics,
+    label: lit("Export diagnostic bundle"),
+    aliases: [lit("export bundle"), lit("copy system info")],
+    keywords: ["export", "bundle", "zip", "support", "redaction"],
+    targetId: "diagnostics.support",
   },
 
   /* ── Handbook / Help / Account ──────────────────────────────────────── */

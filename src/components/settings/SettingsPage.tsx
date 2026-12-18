@@ -22,6 +22,7 @@ import {
   Microphone,
   Palette,
   Plug,
+  Pulse,
   Rss,
   Gear as SettingsIcon,
   Shield,
@@ -40,9 +41,10 @@ import { useModal } from "../common/Modal";
 import { NumericInput } from "../common";
 import { Switch } from "../common/Switch";
 import { cn } from "../../utils";
-import { importWithRetry } from "../../utils/importWithRetry";
+import { createRetryableLazy } from "../../utils/retryableLazy";
 import { useMobileShell } from "../../hooks/useMobileShell";
 import { isTauri } from "../../lib/tauri";
+import { resolveCurrentAppPlatform } from "../../lib/platformCapabilities";
 import { usePlatformCapability } from "../../hooks/usePlatformCapability";
 import { checkForUpdates, setSkippedVersion, type UpdateInfo } from "../../utils/updateChecker";
 import { useAccountStore, useSettingsStore, useTabsStore } from "../../stores";
@@ -95,16 +97,11 @@ export { SettingsTab } from "./settingsSections";
  * each panel is fetched when its section is first shown. Named exports are
  * adapted to React.lazy's default-export shape, mirroring TabRegistry.
  */
-function lazySection<T extends React.ComponentType<never>>(
+function lazySection<T extends React.ComponentType<any>>(
   name: string,
   loader: () => Promise<{ default: T }>
-) {
-  return lazy(() =>
-    importWithRetry(name, loader).catch((err) => {
-      console.error(`[SettingsPage] Failed to lazy-load section "${name}":`, err);
-      throw err;
-    })
-  );
+): React.ComponentType<any> {
+  return createRetryableLazy(name, loader, { logPrefix: "[SettingsPage]" });
 }
 
 const KeyboardShortcutSettings = lazySection("KeyboardShortcutSettings", () =>
@@ -176,6 +173,9 @@ const LanguageLearningSettings = lazySection("LanguageLearningSettings", () =>
 const SmartQueuesSettings = lazySection("SmartQueuesSettings", () =>
   import("./SmartQueuesSettings").then((m) => ({ default: m.SmartQueuesSettings }))
 );
+const DiagnosticsSettingsPanel = lazySection("DiagnosticsSettingsPanel", () =>
+  import("./DiagnosticsSettingsPanel").then((m) => ({ default: m.DiagnosticsSettingsPanel }))
+);
 
 /**
  * Second-stage prefetch: the section chunks are a SECOND lazy layer beneath
@@ -207,6 +207,7 @@ const SETTINGS_SECTION_LOADERS: Array<() => Promise<unknown>> = [
   () => import("./AiIndexPanel"),
   () => import("./UserProfilePanel"),
   () => import("./LanguageLearningSettings"),
+  () => import("./DiagnosticsSettingsPanel"),
 ];
 
 let sectionsPrefetched = false;
@@ -343,6 +344,7 @@ const SETTINGS_TAB_ICONS: Record<SettingsTab, React.ElementType> = {
   [SettingsTab.Notifications]: Bell,
   [SettingsTab.Privacy]: Shield,
   [SettingsTab.Embeddings]: Brain,
+  [SettingsTab.Diagnostics]: Pulse,
   [SettingsTab.Handbook]: BookOpenText,
   [SettingsTab.Help]: Lifebuoy,
 };
@@ -367,6 +369,7 @@ const SETTINGS_TAB_DESCRIPTIONS: Record<SettingsTab, string> = {
   [SettingsTab.Notifications]: "Notification and reminder settings",
   [SettingsTab.Privacy]: "Privacy and security settings",
   [SettingsTab.Embeddings]: "Embedding model and whole-library chat indexing",
+  [SettingsTab.Diagnostics]: "Logs, hang detection, performance monitor, investigation presets, and diagnostic bundles",
   [SettingsTab.Handbook]: "User guide and documentation",
   [SettingsTab.Help]: "settings.helpDesc",
 };
@@ -533,9 +536,11 @@ export function SettingsPage() {
     String(state.settings.tts?.provider ?? "system"),
   );
 
+  const existingAccount = useAccountStore((state) => state.isAuthenticated);
   const searchAvailability = useMemo(
     () =>
       createSettingsSearchAvailabilitySnapshot({
+        existingAccount,
         companionEnabled: searchCompanionEnabled,
         fsrsEnabled: searchFsrsEnabled,
         daqeEnabled: searchDaqeEnabled,
@@ -545,6 +550,7 @@ export function SettingsPage() {
     // unavailable controls disappear rather than becoming dead results.
     [
       localeRevision,
+      existingAccount,
       searchCompanionEnabled,
       searchFsrsEnabled,
       searchDaqeEnabled,
@@ -952,6 +958,7 @@ export function SettingsPage() {
           {activeTab === SettingsTab.Privacy && (
             <PrivacySettings onChange={() => setHasChanges(true)} />
           )}
+          {activeTab === SettingsTab.Diagnostics && <DiagnosticsSettingsPanel />}
           {activeTab === SettingsTab.Handbook && <HandbookSettings />}
           {activeTab === SettingsTab.Help && <HelpSettings />}
           </Suspense>
@@ -1099,6 +1106,8 @@ function GeneralSettings({ onChange }: { onChange: () => void }) {
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const isDesktop = isTauri();
+  const platform = resolveCurrentAppPlatform();
+  const isMobilePlatform = platform === "android" || platform === "ios";
   // §2.2: the updater / check-for-updates row is gated through the platform
   // capability registry — real desktop (and Android sideload) only, never the
   // iOS webview where `isTauri()` alone would wrongly expose self-update
@@ -1331,9 +1340,11 @@ function GeneralSettings({ onChange }: { onChange: () => void }) {
         )}
       </SettingsSection>
 
-      <SettingsSection title={t("haptics.sectionTitle")} searchId="general.haptics">
-        <HapticsSettingsControl />
-      </SettingsSection>
+      {isMobilePlatform && (
+        <SettingsSection title={t("haptics.sectionTitle")} searchId="general.haptics">
+          <HapticsSettingsControl />
+        </SettingsSection>
+      )}
 
       <SettingsSection title={t("settings.data")} description={t("settings.dataDesc")} searchId="general.data">
         <SettingsRow label={t("settings.dataLocation")} description={t("settings.dataLocationDesc")} searchId="general.dataLocation">
@@ -1423,6 +1434,8 @@ function AppearanceSettings({ onChange }: { onChange: () => void }) {
   const { t } = useI18n();
   const { toolbarPosition, splitViewSpawn } = settings.interface;
   const companion = settings.interface.companion;
+  const platform = resolveCurrentAppPlatform();
+  const isMobilePlatform = platform === "android" || platform === "ios";
 
   // Apply font family when it changes
   useEffect(() => {
@@ -1444,6 +1457,61 @@ function AppearanceSettings({ onChange }: { onChange: () => void }) {
     <>
       <SettingsSection title={t("settings.theme")} description={t("settings.themeDesc")} searchId="appearance.theme">
         <ThemePicker />
+        <SettingsRow
+          label="Animation Quality Governor"
+          description="Control frame rate, render scale, and battery impact for animated themes."
+          searchId="appearance.performanceGovernor"
+        >
+          <select
+            value={settings.appearance.themeQualityPreset ?? "auto"}
+            aria-label="Animation Quality Governor"
+            onChange={(e) => {
+              updateSettingsCategory("appearance", {
+                themeQualityPreset: e.target.value as typeof settings.appearance.themeQualityPreset,
+              });
+              onChange();
+            }}
+            className="px-3 py-2 rounded-md border border-border bg-background text-foreground text-sm"
+          >
+            <option value="auto">Automatic</option>
+            <option value="off">Off (Static only)</option>
+            <option value="battery-saver">Battery Saver</option>
+            <option value="low">Low (15 FPS)</option>
+            <option value="balanced">Balanced (30 FPS)</option>
+            <option value="high">High (60 FPS)</option>
+            <option value="ultra">Ultra</option>
+          </select>
+        </SettingsRow>
+        <SettingsRow
+          label="Theme Backdrop Blur"
+          description="Enable translucent glass blur where supported; disable for crisp opaque surfaces or lower GPU use."
+          searchId="appearance.backdropBlur"
+        >
+          <Switch
+            checked={settings.appearance.themeBackdropBlurEnabled ?? true}
+            aria-label="Theme Backdrop Blur"
+            touchTarget
+            onCheckedChange={(checked) => {
+              updateSettingsCategory("appearance", { themeBackdropBlurEnabled: checked });
+              onChange();
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Ambient Theme Soundscapes"
+          description="Optional local soundscapes (off by default; automatically ducks during TTS and media playback)."
+          searchId="appearance.ambientSoundscape"
+        >
+          <Switch
+            checked={settings.appearance.soundscapeEnabled ?? false}
+            aria-label="Ambient Theme Soundscapes"
+            touchTarget
+            onCheckedChange={(checked) => {
+              updateSettingsCategory("appearance", { soundscapeEnabled: checked });
+              onChange();
+            }}
+          />
+        </SettingsRow>
       </SettingsSection>
 
       <SettingsSection title="Display Mode & E-Ink" description="Monochrome profiles and reader hardware optimizations" searchId="appearance.eink">
@@ -1885,26 +1953,28 @@ function AppearanceSettings({ onChange }: { onChange: () => void }) {
           </div>
         </SettingsRow>
 
-        <SettingsRow
-          label={t("settings.volumeRockerScroll")}
-          description={t("settings.volumeRockerScrollDesc")}
-          searchId="appearance.volumeRocker"
-        >
-          <select
-            className="w-full sm:w-auto px-3 py-2 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary text-sm min-h-[44px]"
-            value={settings.interface.volumeRockerScroll || "none"}
-            onChange={(e) => {
-              updateSettingsCategory("interface", {
-                volumeRockerScroll: e.target.value as "none" | "page" | "scroll",
-              });
-              onChange();
-            }}
+        {isMobilePlatform && (
+          <SettingsRow
+            label={t("settings.volumeRockerScroll")}
+            description={t("settings.volumeRockerScrollDesc")}
+            searchId="appearance.volumeRocker"
           >
-            <option value="none">Disabled (System Default)</option>
-            <option value="page">Page Up / Down (Next/Prev Page)</option>
-            <option value="scroll">Smooth Scroll Up / Down</option>
-          </select>
-        </SettingsRow>
+            <select
+              className="w-full sm:w-auto px-3 py-2 bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary text-sm min-h-[44px]"
+              value={settings.interface.volumeRockerScroll || "none"}
+              onChange={(e) => {
+                updateSettingsCategory("interface", {
+                  volumeRockerScroll: e.target.value as "none" | "page" | "scroll",
+                });
+                onChange();
+              }}
+            >
+              <option value="none">Disabled (System Default)</option>
+              <option value="page">Page Up / Down (Next/Prev Page)</option>
+              <option value="scroll">Smooth Scroll Up / Down</option>
+            </select>
+          </SettingsRow>
+        )}
 
         <SettingsRow label={t("settings.compactMode")} description={t("settings.compactModeDesc")} searchId="appearance.compactMode">
           <Switch
@@ -2039,8 +2109,8 @@ function PrivacySettings({ onChange: _onChange }: { onChange: () => void }) {
         </p>
       </div>
 
-      {/* Cloud Data Export (hidden when Plethora Cloud is unavailable) */}
-      {isPlethoraCloudAvailable() && (
+      {/* Retain export and deletion for existing accounts even when registration is closed. */}
+      {(isAuthenticated || isPlethoraCloudAvailable()) && (
         <div className="p-6 bg-card border rounded-lg space-y-3">
           <SettingsSearchTarget id="privacy.exportCloudData" label="Machine-Readable Data Export">
             <h3 className="text-base font-semibold text-foreground">Machine-Readable Data Export</h3>
@@ -2059,7 +2129,7 @@ function PrivacySettings({ onChange: _onChange }: { onChange: () => void }) {
       )}
 
       {/* In-App Account Deletion (hidden when Plethora Cloud is unavailable) */}
-      {isPlethoraCloudAvailable() && (
+      {(isAuthenticated || isPlethoraCloudAvailable()) && (
         <div className="p-6 bg-destructive/5 border border-destructive/20 rounded-lg space-y-3">
           <SettingsSearchTarget id="privacy.deleteAccount" label="Delete Account & Wipe Cloud Storage">
             <h3 className="text-base font-semibold text-destructive">Delete Account & Wipe Cloud Storage</h3>
@@ -2079,7 +2149,7 @@ function PrivacySettings({ onChange: _onChange }: { onChange: () => void }) {
         </div>
       )}
 
-      {isPlethoraCloudAvailable() && showDeleteFlow && (
+      {(isAuthenticated || isPlethoraCloudAvailable()) && showDeleteFlow && (
         <DeleteAccountFlow open onClose={() => setShowDeleteFlow(false)} />
       )}
     </div>

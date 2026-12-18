@@ -1,11 +1,14 @@
 import { compareManualQueueOrder, resolveDisplaySlider } from "../utils/queueManualOrder";
-import { parseOpenAICompletion, parseAnthropicCompletion } from "../api/llm/response";
+import { browserChatCompletion, prepareBrowserContextRequest } from "./browserLlmTransport";
+import { registerBrowserLanguageHandlers } from "./browserLanguageBackend";
+import { registerBrowserSmartFeedHandlers } from "./browserSmartFeedsBackend";
 /**
  * Browser backend command handlers
  * Maps Tauri command names to IndexedDB operations
  */
 
 import * as db from './database.js';
+import { readerContext, submit as submitReadingStop, type Command as ReadingCommand } from "./readingContinuation/storage";
 import { browserVideoExtractCommand, listBrowserVideoExtractCandidates } from './browserVideoExtracts';
 import { createBrowserAssistantCard } from './browserAssistantCards';
 import { claimBrowserAudioOwner, commitBrowserAudioCheckpoint, getBrowserAudioCheckpoint, getBrowserAudioSession, saveBrowserAudioSession } from '../services/audio/browserAudioCheckpoints';
@@ -91,9 +94,7 @@ import type {
     LanguageMemorizationLinkInput,
 } from '../types/languageKnowledge';
 import { getPositionProgress, type DocumentPosition } from '../types/position';
-import {
-    fetchYouTubeTranscript,
-} from '../utils/youtubeTranscriptBrowser';
+import { extractYouTubeVideoId } from '../utils/youtubeEmbed';
 import {
     getRecentlyViewedIds,
 } from './queueSession';
@@ -1027,6 +1028,14 @@ const browserPlaylistSettings = {
 };
 
 const browserPlaylistSubscriptions = new Map<string, any>();
+
+function effectiveQueueReadingDate(
+    doc: { next_reading_date?: string },
+    migrated?: { release: number | null },
+) {
+    if (!migrated) return doc.next_reading_date;
+    return migrated.release === null ? undefined : new Date(migrated.release).toISOString();
+}
 
 const commandHandlers: Record<string, CommandHandler> = {
     get_video_extract_lifecycle: async (args) => browserVideoExtractCommand('get_video_extract_lifecycle', args),
@@ -2182,6 +2191,13 @@ const commandHandlers: Record<string, CommandHandler> = {
 
     get_queue_external_priorities: async () => db.getQueueExternalPriorities(),
 
+    dismiss_document: async ({ id, dismissed }) => {
+        if (typeof id !== "string" || !id || typeof dismissed !== "boolean") {
+            throw new Error("Invalid document dismissal");
+        }
+        return toCamelCase(await db.updateDocument(id, { is_dismissed: dismissed }));
+    },
+
     archive_document: async (args) => {
         const id = args.id as string;
         const archived = args.archived as boolean;
@@ -2564,6 +2580,10 @@ const commandHandlers: Record<string, CommandHandler> = {
         return null;
     },
 
+    update_pdf_annotation: async (args) => toCamelCase(
+        await db.updatePdfAnnotation(args.patch as Parameters<typeof db.updatePdfAnnotation>[0]),
+    ),
+
     delete_extract: async (args) => {
         const id = args.id as string;
         await db.deleteExtract(id);
@@ -2883,6 +2903,41 @@ const commandHandlers: Record<string, CommandHandler> = {
         return null;
     },
 
+    bulk_delete_items: async (args) => {
+        const itemIds = Array.isArray(args?.itemIds) ? (args.itemIds as string[]) : [];
+        const succeeded: string[] = [];
+        const failed: string[] = [];
+        const errors: string[] = [];
+        for (const id of itemIds) {
+            try {
+                const learningItem = await db.getLearningItem(id);
+                if (learningItem) {
+                    await db.deleteLearningItem(id);
+                    succeeded.push(id);
+                    continue;
+                }
+                const extract = await db.getExtract(id);
+                if (extract) {
+                    await db.deleteExtract(id);
+                    succeeded.push(id);
+                    continue;
+                }
+                const doc = await db.getDocument(id);
+                if (doc) {
+                    await db.deleteDocument(id);
+                    succeeded.push(id);
+                    continue;
+                }
+                failed.push(id);
+                errors.push(`${id}: Queue item ${id} not found`);
+            } catch (err) {
+                failed.push(id);
+                errors.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
+        return { succeeded, failed, errors };
+    },
+
     get_queue: async (args) => {
         const collectionId = args?.collectionId as string | undefined;
         const strict = args.orderingMode === "strict_manual";
@@ -2899,6 +2954,7 @@ const commandHandlers: Record<string, CommandHandler> = {
         const items: BrowserQueueRow[] = [];
 
         for (const doc of docs) {
+            if (doc.is_dismissed) continue;
             items.push({
                 id: doc.id,
                 document_id: doc.id,
@@ -2986,8 +3042,7 @@ const commandHandlers: Record<string, CommandHandler> = {
         const collectionId = args.collectionId as string | undefined;
         const strict = args.orderingMode === "strict_manual";
         const docs = (await db.getDocuments()).filter((doc) =>
-            !doc.is_archived && (!strict || (!doc.is_dismissed &&
-                (!collectionId || isInBrowserCollection(doc, collectionId)))),
+            !strict || !collectionId || isInBrowserCollection(doc, collectionId),
         );
         const now = new Date().toISOString();
         
@@ -3003,7 +3058,12 @@ const commandHandlers: Record<string, CommandHandler> = {
             ? new Set(getRecentlyViewedIds(RECENT_VIEW_EXCLUDE_COUNT))
             : new Set<string>();
         
+        const { readQueueEligibility } = await import("./readingContinuation/offerPreview");
+        const readingDates = await readQueueEligibility(await db.openDatabase(), Date.parse(now));
         const dueDocs = docs.filter((doc) => {
+            const migrated = readingDates.get(doc.id);
+            if (migrated) return migrated.ready;
+            if (doc.is_archived || doc.is_dismissed) return false;
             const isNew = !doc.next_reading_date;
             const isDue = doc.next_reading_date && doc.next_reading_date <= now;
             
@@ -3051,7 +3111,7 @@ const commandHandlers: Record<string, CommandHandler> = {
             priority_score: doc.priority_score,
             entity_id: doc.id,
             priority: doc.priority_score ?? 50,
-            due_date: doc.next_reading_date,
+            due_date: effectiveQueueReadingDate(doc, readingDates.get(doc.id)),
             estimated_time: 10,
             tags: doc.tags || [],
             category: doc.category,
@@ -3065,12 +3125,19 @@ const commandHandlers: Record<string, CommandHandler> = {
         const strict = args.orderingMode === "strict_manual";
         const inScope = (row: { collection_id?: string }) =>
             !strict || !collectionId || isInBrowserCollection(row, collectionId);
-        const docs = (await db.getDocuments()).filter((doc) =>
-            !doc.is_archived && (!strict || !doc.is_dismissed) && inScope(doc),
-        );
-        const activeDocIds = new Set(docs.map((doc) => doc.id));
+        const docs = (await db.getDocuments()).filter(inScope);
+        // Retain legacy parent filtering for extracts/cards. The document
+        // branch uses its own authoritative lifecycle state after cutover.
+        const activeDocIds = new Set(docs.filter(
+            (doc) => !doc.is_archived && (!strict || !doc.is_dismissed),
+        ).map((doc) => doc.id));
         const now = new Date().toISOString();
-        const dueDocs = docs.filter((doc) => !doc.next_reading_date || doc.next_reading_date <= now);
+        const { readQueueEligibility } = await import("./readingContinuation/offerPreview");
+        const readingDates = await readQueueEligibility(await db.openDatabase(), Date.parse(now));
+        const dueDocs = docs.filter((doc) => {
+            const migrated = readingDates.get(doc.id);
+            return migrated ? migrated.ready : !doc.is_archived && !doc.is_dismissed && (!doc.next_reading_date || doc.next_reading_date <= now);
+        });
         const dueExtracts = await db.getDueExtracts();
         const dueLearningItems = await db.getDueLearningItems();
 
@@ -3090,7 +3157,7 @@ const commandHandlers: Record<string, CommandHandler> = {
                 priority_score: doc.priority_score,
                 entity_id: doc.id,
                 priority: doc.priority_score ?? 50,
-                due_date: doc.next_reading_date,
+                due_date: effectiveQueueReadingDate(doc, readingDates.get(doc.id)),
                 estimated_time: 10,
                 tags: doc.tags || [],
                 category: doc.category,
@@ -3161,7 +3228,34 @@ const commandHandlers: Record<string, CommandHandler> = {
 
     get_next_queue_item: async (args) => {
         const items = await commandHandlers.get_queue(args) as BrowserQueueRow[];
-        return items[0] ?? null;
+        const first = items[0] ?? null;
+        if (first && first.item_type === "document" && args?.orderingMode !== "strict_manual") {
+            const { activeWritableOwner } = await import("./readingContinuation/storage");
+            const { readOfferPreviewDetails } = await import("./readingContinuation/offerPreview");
+            const { canonicalReadingScope } = await import("./readingContinuation/queueScope");
+            const connection = await db.openDatabase();
+            const owner = await activeWritableOwner(connection);
+            if (owner) {
+                const collectionId = args?.collectionId as string | undefined;
+                const scope = canonicalReadingScope({
+                    collections: collectionId ? [collectionId] : null,
+                });
+                const members = new Set<string>(
+                    items.filter((it) => it.item_type === "document").map((it) => String(it.document_id))
+                );
+                const preview = await readOfferPreviewDetails(
+                    connection,
+                    { owner, scope, members, seen: new Set(), failed: new Set() },
+                    Date.now(),
+                    1
+                );
+                const winnerId = preview?.ids[0];
+                if (winnerId) {
+                    return items.find((it) => it.item_type === "document" && it.document_id === winnerId) ?? first;
+                }
+            }
+        }
+        return first;
     },
 
     get_queue_items: async (args) => {
@@ -3180,13 +3274,20 @@ const commandHandlers: Record<string, CommandHandler> = {
         const docs = (await db.getDocuments()).filter((doc) => !doc.is_archived);
         const activeDocIds = new Set(docs.map((doc) => doc.id));
         const now = new Date().toISOString();
-        const dueDocs = docs.filter((doc) => !doc.next_reading_date || doc.next_reading_date <= now);
+        const { readQueueEligibility } = await import("./readingContinuation/offerPreview");
+        const readingDates = await readQueueEligibility(await db.openDatabase(), Date.parse(now));
+        const dueDocs = docs.filter((doc) => {
+            const migrated = readingDates.get(doc.id);
+            return migrated
+                ? migrated.ready
+                : !doc.is_dismissed && (!doc.next_reading_date || doc.next_reading_date <= now);
+        });
         const dueExtracts = (await db.getDueExtracts()).filter((ext) => activeDocIds.has(ext.document_id));
         const dueLearningItems = (await db.getDueLearningItems()).filter(
             (item) => !item.document_id || activeDocIds.has(item.document_id)
         );
         return {
-            total_items: docs.length + dueExtracts.length + dueLearningItems.length,
+            total_items: docs.filter(doc => !doc.is_dismissed).length + dueExtracts.length + dueLearningItems.length,
             due_today: dueDocs.length + dueExtracts.length + dueLearningItems.length,
             overdue: 0,
             new_items: 0,
@@ -3543,6 +3644,12 @@ const commandHandlers: Record<string, CommandHandler> = {
     // Document/Extract rating commands (FSRS scheduling for browser)
     rate_document: async (args) => {
         const request = args.request as { document_id: string; rating: number; time_taken?: number };
+        const readingCtx = await readerContext(await db.openDatabase(), request.document_id);
+        if (readingCtx) {
+            throw new Error(
+                "Document rating is retired for migrated documents; use submit_reading_stop.",
+            );
+        }
         const doc = await db.getDocument(request.document_id);
         if (!doc) {
             throw new Error(`Document ${request.document_id} not found`);
@@ -3562,6 +3669,14 @@ const commandHandlers: Record<string, CommandHandler> = {
 
         // Calculate base interval from FSRS-7
         let intervalDays = selected.interval;
+        const intervalModifier = (doc as { interval_modifier?: number }).interval_modifier;
+        if (
+            typeof intervalModifier === "number" &&
+            Number.isFinite(intervalModifier) &&
+            intervalModifier > 0
+        ) {
+            intervalDays *= intervalModifier;
+        }
         
         // Apply bounds for "Hard" rating (rating = 2)
         if (request.rating === 2) {
@@ -3825,7 +3940,7 @@ const commandHandlers: Record<string, CommandHandler> = {
             date.setDate(start.getDate() + i);
             const dateStr = date.toISOString().split("T")[0];
             const dueLearning = items.filter((item) => (item.due_date || "").startsWith(dateStr) && !item.is_suspended).length;
-            const dueDocs = docs.filter((doc) => (doc.next_reading_date || "").startsWith(dateStr) && !doc.is_archived).length;
+            const dueDocs = docs.filter((doc) => (doc.next_reading_date || "").startsWith(dateStr) && !doc.is_archived && !doc.is_dismissed).length;
             points.push({
                 date: dateStr,
                 due_learning_items: dueLearning,
@@ -4047,7 +4162,7 @@ const commandHandlers: Record<string, CommandHandler> = {
             val_loss_before: 0,
             val_loss_after: 0,
             iterations: 0,
-            message: "Plethora Precision parameter fitting runs in the desktop app; browser data stays on this device.",
+            message: "SM-20 parameter fitting runs in the desktop app; browser data stays on this device.",
         };
     },
 
@@ -4061,7 +4176,7 @@ const commandHandlers: Record<string, CommandHandler> = {
             val_loss_before: 0,
             val_loss_after: 0,
             iterations: 0,
-            message: "Plethora Precision parameter fitting runs in the desktop app; browser data stays on this device.",
+            message: "SM-20 parameter fitting runs in the desktop app; browser data stays on this device.",
         };
     },
 
@@ -4269,7 +4384,7 @@ const commandHandlers: Record<string, CommandHandler> = {
 
         if (videoId) {
             try {
-                const noembedResponse = await fetch(`https://noembed.com/embed?url=https://www.youtube.com/watch?v=${videoId}`);
+                const noembedResponse = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`);
                 if (noembedResponse.ok) {
                     const data = await noembedResponse.json();
                     if (data?.title) {
@@ -4292,76 +4407,34 @@ const commandHandlers: Record<string, CommandHandler> = {
     save_youtube_transcript_segments: async (args) => {
         const videoId = args.videoId as string;
         const segments = args.segments as Array<{ text: string; start: number; duration: number }>;
-        if (!videoId || !Array.isArray(segments) || segments.some((s) => !Number.isFinite(s.start) || s.start < 0 || !Number.isFinite(s.duration) || s.duration < 0)) throw new Error("Invalid transcript segments");
+        if (args.authorized !== true || !/^[\w-]{11}$/.test(videoId) || !Array.isArray(segments) || !segments.length ||
+            segments.some((s) => !s.text.trim() || !Number.isFinite(s.start) || s.start < 0 || !Number.isFinite(s.duration) || s.duration < 0)) {
+            throw new Error("Invalid or unauthorized transcript");
+        }
         const transcript = segments.map((s) => `[${Math.floor(s.start / 60)}:${String(Math.floor(s.start % 60)).padStart(2, "0")}] ${s.text}`).join("\n");
         const documents = await db.getDocuments();
-        const ids = documents.filter((doc) => doc.id === args.documentId || (doc.file_type === "youtube" && doc.file_path.includes(videoId))).map((doc) => doc.id);
+        const ids = documents.filter((doc) => doc.file_type === "youtube" && extractYouTubeVideoId(doc.file_path) === videoId).map((doc) => doc.id);
+        if (args.documentId && !ids.includes(String(args.documentId))) throw new Error("Document does not match this video");
+        localStorage.setItem(`plethora:youtube-transcript:${videoId}`, JSON.stringify({
+            segments, language: args.language, savedAt: Date.now(), source: "local-file", authorization: "user-confirmed",
+        }));
         for (const id of ids) await db.updateDocument(id, { content: transcript });
-        // Timed segments remain available across reloads and in offline PWA sessions.
-        localStorage.setItem(`plethora:youtube-transcript:${videoId}`, JSON.stringify({ segments, language: args.language, savedAt: Date.now() }));
     },
 
     get_youtube_transcript_by_id: async (args) => {
-        const videoId = args.videoId as string;
-        const language = args.language as string | undefined;
-
-        if (!videoId) {
-            console.warn('[Browser] No videoId provided for transcript fetch');
-            return [];
+        const raw = localStorage.getItem(`plethora:youtube-transcript:${args.videoId}`);
+        const cached = raw ? JSON.parse(raw) : undefined;
+        if (!Array.isArray(cached?.segments) || !cached.segments.length ||
+            (args.language && cached.language && args.language !== cached.language)) {
+            throw new Error("No local transcript. Import an authorized caption file.");
         }
-
-        try {
-            if (!args.forceRefresh) {
-                const raw = localStorage.getItem(`plethora:youtube-transcript:${videoId}`);
-                const cached = raw ? JSON.parse(raw) : undefined;
-                if (cached && (!language || !cached.language || cached.language === language) && (cached.segments?.length || Date.now() - cached.savedAt < 86400000)) {
-                    if (cached.segments.length) await commandHandlers.save_youtube_transcript_segments({ ...args, segments: cached.segments, language: cached.language });
-                    return cached.segments;
-                }
-            }
-            const result = await fetchYouTubeTranscript(videoId, language);
-            await commandHandlers.save_youtube_transcript_segments({ ...args, segments: result.segments, language: result.language });
-            return result.segments;
-        } catch (error) {
-            console.warn('[Browser] Failed to fetch YouTube transcript:', error);
-            // Re-throw specific errors so the UI can show appropriate messages
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            if (errorMsg.includes('does not have captions') || 
-                errorMsg.includes('age-restricted') ||
-                errorMsg.includes('requires consent') ||
-                errorMsg.includes('bot detection') ||
-                errorMsg.includes('Sign in to confirm') ||
-                errorMsg.includes('CORS') ||
-                errorMsg.includes('local development')) {
-                throw error;
-            }
-            // Return empty array for other errors to maintain compatibility
-            return [];
-        }
+        return cached.segments;
     },
 
     get_youtube_transcript: async (args) => {
-        const url = args.url as string;
-        const language = args.language as string | undefined;
-
-        if (!url) {
-            console.warn('[Browser] No URL provided for transcript fetch');
-            return [];
-        }
-
-        try {
-            const result = await fetchYouTubeTranscript(url, language);
-            return result.segments;
-        } catch (error) {
-            console.warn('[Browser] Failed to fetch YouTube transcript:', error);
-            return [];
-        }
-    },
-
-    check_ytdlp: async () => {
-        // In browser mode, we use the browser-based transcript fetching
-        // which doesn't require yt-dlp, so we return true
-        return true;
+        const videoId = extractYouTubeVideoId(String(args.url));
+        if (!videoId) throw new Error("Invalid YouTube URL");
+        return commandHandlers.get_youtube_transcript_by_id({ ...args, videoId });
     },
 
     get_youtube_video_info: async (args) => {
@@ -4382,7 +4455,7 @@ const commandHandlers: Record<string, CommandHandler> = {
         }
 
         // Use noembed to get video info
-        const response = await fetch(`https://noembed.com/embed?url=https://www.youtube.com/watch?v=${videoId}`);
+        const response = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`);
         if (!response.ok) {
             throw new Error('Failed to fetch video info');
         }
@@ -4860,64 +4933,6 @@ const commandHandlers: Record<string, CommandHandler> = {
         throw new Error(`Failed to fetch feed after trying all methods. Last error: ${lastError?.message || 'Unknown error'}`);
     },
 
-    // Anna's Archive / LibGen search - using Library Genesis API
-    search_books: async (args) => {
-        const { searchLibGen } = await import('../api/libgen');
-        const query = args.query as string;
-        const limit = (args.limit as number) || 25;
-        
-        try {
-            const books = await searchLibGen({
-                query,
-                count: limit,
-                sortBy: 'def',
-                reverse: false,
-            });
-            
-            // Convert to the expected format
-            return books.map(book => ({
-                id: book.md5 || book.id,
-                title: book.title,
-                author: book.author || null,
-                year: book.year ? parseInt(book.year) : null,
-                publisher: book.publisher || null,
-                language: book.language || null,
-                formats: [book.extension.toUpperCase()],
-                cover_url: book.cover || null,
-                description: book.description || null,
-                isbn: book.isbn || null,
-                md5: book.md5 || null,
-                file_size: book.size || null,
-            }));
-        } catch (error) {
-            console.error('[Browser] LibGen search failed:', error);
-            throw error;
-        }
-    },
-
-    download_book: async (args) => {
-        const { getDownloadLink } = await import('../api/libgen');
-        const bookId = args.bookId as string;
-        const format = (args.format as string)?.toLowerCase() || 'pdf';
-        
-        try {
-            const downloadUrl = await getDownloadLink(bookId);
-            
-            // Open the download URL in a new tab
-            // Note: Actual file download may require going through LibGen's download page
-            window.open(downloadUrl, '_blank');
-            
-            return {
-                file_path: downloadUrl,
-                file_name: `${bookId}.${format}`,
-                file_size: 0, // Size unknown until download starts
-            };
-        } catch (error) {
-            console.error('[Browser] Book download failed:', error);
-            throw error;
-        }
-    },
-
     // PDF to HTML conversion (not available in browser mode)
     convert_pdf_to_html: async () => {
         throw new Error('PDF to HTML conversion requires the desktop app (Tauri). This feature is not available in web browser mode.');
@@ -4936,213 +4951,33 @@ const commandHandlers: Record<string, CommandHandler> = {
         return await importDemoContentManually();
     },
 
-    get_available_mirrors: async () => {
-        return [];
-    },
-
     // LLM commands
     llm_chat: async (args) => {
-        const provider = args.provider as string;
-        const model = args.model as string | undefined;
-        const messages = args.messages as Array<{ role: string; content: string }>;
-        const temperature = (args.temperature as number) ?? 0.7;
-        const maxTokens = (args.maxTokens as number) || 2000;
-        const apiKey = args.apiKey as string | undefined;
-        const baseUrl = args.baseUrl as string | undefined;
-
-        if (providerRequiresApiKey(provider as 'openai' | 'anthropic' | 'gemini' | 'deepseek' | 'ollama' | 'openrouter', baseUrl) && !apiKey) {
-            throw new Error('API key is required');
-        }
-
-        // In browser mode, we support OpenRouter and OpenAI-compatible APIs
-        const providerConfig: Record<string, { url: string; defaultModel: string }> = {
-            openrouter: { url: baseUrl || 'https://openrouter.ai/api/v1', defaultModel: 'anthropic/claude-3.5-sonnet' },
-            openai: { url: baseUrl || 'https://api.openai.com/v1', defaultModel: 'gpt-4o' },
-            gemini: { url: baseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai', defaultModel: 'gemini-3.5-flash' },
-            deepseek: { url: baseUrl || 'https://api.deepseek.com/v1', defaultModel: 'deepseek-chat' },
-            anthropic: { url: baseUrl || 'https://api.anthropic.com/v1', defaultModel: 'claude-3-5-sonnet-20241022' },
-        };
-
-        const config = providerConfig[provider];
-        if (!config) {
-            throw new Error(`Provider '${provider}' is not supported in browser mode. Supported: openrouter, openai, gemini, deepseek, anthropic`);
-        }
-
-        const actualModel = model || config.defaultModel;
-
-        if (provider === 'anthropic') {
-            const response = await fetch(`${config.url}/messages`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-api-key': apiKey!,
-                    'anthropic-version': '2023-06-01',
-                    'anthropic-dangerous-direct-browser-access': 'true',
-                },
-                body: JSON.stringify({
-                    model: actualModel,
-                    max_tokens: maxTokens,
-                    temperature,
-                    messages: messages.filter(m => m.role !== 'system').map(m => ({
-                        role: m.role,
-                        content: m.content,
-                    })),
-                    system: messages.find(m => m.role === 'system')?.content,
-                }),
-            });
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(`Anthropic API error (${response.status}): ${errorText}`);
-            }
-
-            const data = await response.json();
-            return parseAnthropicCompletion(data);
-        }
-
-        // OpenAI-compatible API (OpenAI, OpenRouter)
-        const headers: Record<string, string> = {
-            'Content-Type': 'application/json',
-        };
-        if (apiKey) {
-            headers['Authorization'] = `Bearer ${apiKey}`;
-        }
-
-        // Add OpenRouter-specific headers
-        if (provider === 'openrouter') {
-            headers['HTTP-Referer'] = 'https://plethora.app';
-            headers['X-Title'] = 'Plethora';
-        }
-
-        const response = await fetch(`${config.url}/chat/completions`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-                model: actualModel,
-                messages: messages.map(m => ({ role: m.role, content: m.content })),
-                temperature,
-                max_tokens: maxTokens,
-            }),
+        return browserChatCompletion({
+            provider: args.provider as import('../api/llm').LLMProvider,
+            model: args.model as string | undefined,
+            messages: args.messages as import('../api/llm').LLMMessage[],
+            temperature: args.temperature as number | undefined,
+            maxTokens: args.maxTokens as number | undefined,
+            apiKey: args.apiKey as string | undefined,
+            baseUrl: args.baseUrl as string | undefined,
+            pinEndpoint: args.pinEndpoint === true,
+            policy: args.policy as import('../api/llm').LlmRequestPolicy | undefined,
         });
-
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`${provider} API error (${response.status}): ${errorText}`);
-        }
-
-        const data = await response.json();
-        return parseOpenAICompletion(data);
     },
 
     llm_chat_with_context: async (args) => {
-        const provider = args.provider as string;
-        const model = args.model as string | undefined;
-        const messages = args.messages as Array<{ role: string; content: string }>;
-        const context = args.context as {
-          type: string;
-          documentId?: string;
-          content?: unknown;
-          selection?: string;
-          contextWindowTokens?: number;
-          promptBudgetTokens?: number;
-          configuredContextTokens?: number;
-          maxOutputTokens?: number;
-        };
-        const apiKey = args.apiKey as string | undefined;
-        const baseUrl = args.baseUrl as string | undefined;
-
-        const decodeByteString = (value: string): string => {
-            const bytes = value.split(",").map((part) => parseInt(part.trim(), 10));
-            if (bytes.some((byte) => Number.isNaN(byte))) {
-                return value;
-            }
-            try {
-                return new TextDecoder("utf-8").decode(Uint8Array.from(bytes));
-            } catch {
-                return value;
-            }
-        };
-
-        const normalizeContextContent = (value: unknown): string | undefined => {
-            if (value == null) return undefined;
-            if (typeof value === "string") {
-                const trimmed = value.trim();
-                const bytePattern = /^\d{1,3}(?:,\s*\d{1,3})+$/;
-                return bytePattern.test(trimmed) ? decodeByteString(trimmed) : trimmed;
-            }
-            if (value instanceof Uint8Array) {
-                return new TextDecoder("utf-8").decode(value);
-            }
-            if (Array.isArray(value) && value.every((entry) => typeof entry === "number")) {
-                try {
-                    return new TextDecoder("utf-8").decode(Uint8Array.from(value));
-                } catch {
-                    return value.join(",");
-                }
-            }
-            return String(value);
-        };
-
-        const trimContext = (value: string | undefined, maxTokens?: number): string | undefined => {
-            if (!value) return undefined;
-            const tokenLimit = maxTokens && maxTokens > 0 ? maxTokens : 2000;
-            const maxChars = tokenLimit * 4;
-            if (value.length <= maxChars) return value;
-            return value.slice(0, maxChars);
-        };
-
-        const promptBudget = context.promptBudgetTokens
-            ?? context.contextWindowTokens;
-        const maxOutput = context.maxOutputTokens
-            && context.maxOutputTokens > 0
-            ? context.maxOutputTokens
-            : 2000;
-
-        const normalizedContent = trimContext(
-            normalizeContextContent(context.content),
-            promptBudget
-        );
-
-        let contextPrompt = '';
-        if (context.type === 'document' && normalizedContent) {
-            contextPrompt = `You are a helpful assistant analyzing the following document content:\n\n${normalizedContent}\n\nAnswer questions based on this document.`;
-            if (context.selection && context.selection.trim().length > 0) {
-                contextPrompt += `\n\nSelected text:\n${context.selection}`;
-            }
-        } else if (context.type === 'video' && normalizedContent) {
-            contextPrompt = `You are a helpful assistant analyzing the following video transcript:\n\n${normalizedContent}\n\nAnswer questions based on this transcript.`;
-            if (context.selection && context.selection.trim().length > 0) {
-                contextPrompt += `\n\nSelected text:\n${context.selection}`;
-            }
-        } else if (context.type === 'web') {
-            if (normalizedContent) {
-                contextPrompt = `You are a helpful assistant analyzing the following web page content:\n\n${normalizedContent}\n\nAnswer questions based on this page.`;
-                if (context.selection && context.selection.trim().length > 0) {
-                    contextPrompt += `\n\nSelected text:\n${context.selection}`;
-                }
-            } else {
-                contextPrompt = 'You are a helpful assistant that can search the web for information.';
-            }
-        } else {
-            contextPrompt = 'You are a helpful assistant.';
-        }
-
-        // Prepend context as system message
-        const messagesWithContext = [
-            { role: 'system', content: contextPrompt },
-            ...messages,
-        ];
-
-        // Call llm_chat with the enhanced messages
-        return await commandHandlers.llm_chat({
-            provider,
-            model,
-            messages: messagesWithContext,
-            temperature: 0.7,
-            maxTokens: maxOutput,
-            apiKey,
-            baseUrl,
+        const prepared = prepareBrowserContextRequest({
+            provider: args.provider as import('../api/llm').LLMProvider,
+            model: args.model as string | undefined,
+            messages: args.messages as import('../api/llm').LLMMessage[],
+            context: args.context as Parameters<typeof prepareBrowserContextRequest>[0]['context'],
+            apiKey: args.apiKey as string | undefined,
+            baseUrl: args.baseUrl as string | undefined,
+            maxTokens: args.maxTokens as number | undefined,
+            policy: args.policy as import('../api/llm').LlmRequestPolicy | undefined,
         });
+        return browserChatCompletion(prepared);
     },
 
     llm_get_models: async (args) => {
@@ -6139,6 +5974,117 @@ commandHandlers.recover_recording_session = sessionUnavailable;
 commandHandlers.stage_session_media = sessionUnavailable;
 commandHandlers.export_partial_recording = sessionUnavailable;
 commandHandlers.import_session_transcript = sessionUnavailable;
+commandHandlers.preview_reading_migration = async (args) => {
+    const { Calendar } = await import("./readingContinuation/calendar");
+    const { previewLegacySchedule, reportLegacyMigration } =
+        await import("./readingContinuation/legacySource");
+    const calendar = new Calendar(args.now as number, args.zone as ConstructorParameters<typeof Calendar>[1]);
+    return reportLegacyMigration(await previewLegacySchedule(await db.openDatabase(), calendar, "preview"));
+};
+commandHandlers.get_reading_stop_context = async (args) =>
+    readerContext(await db.openDatabase(), args.documentId as string);
+commandHandlers.submit_reading_stop = async (args) => {
+    const input = args.input as ReadingCommand;
+    const connection = await db.openDatabase();
+    const context = await readerContext(connection, input.document);
+    if (!context || context.owner !== input.owner || context.generation !== input.generation)
+        throw new Error("Reading upgrade required or generation changed");
+    return submitReadingStop(connection, context.owner, input);
+};
+commandHandlers.preview_reading_offers = async (args) => {
+    const { activeWritableOwner } = await import("./readingContinuation/storage");
+    const { readOfferPreviewDetails } = await import("./readingContinuation/offerPreview");
+    const connection = await db.openDatabase();
+    const owner = await activeWritableOwner(connection);
+    if (!owner) return null;
+    return readOfferPreviewDetails(
+        connection,
+        {
+            owner,
+            scope: args.scope as string,
+            run: (args.run as string | null | undefined) ?? undefined,
+            members: new Set((args.members as string[] | undefined) ?? []),
+            seen: new Set((args.seen as string[] | undefined) ?? []),
+            failed: new Set((args.failed as string[] | undefined) ?? []),
+        },
+        args.now as number,
+        (args.limit as number | undefined) ?? 10
+    );
+};
+commandHandlers.commit_reading_foreground_activation = async (args) => {
+    const { activate } = await import("./readingContinuation/storage");
+    const { readerCalendar } = await import("./readingContinuation/hostCalendar");
+    const proposal = args.proposal as {
+        owner: string;
+        scope: string;
+        run: string;
+        request: string;
+        document: string;
+        generation: string;
+        contentRevision: string;
+        projectionRevision: string;
+        intentHeads: [string, string, string][];
+        phase: "R" | "F" | "P";
+        members: string[];
+        failed: string[];
+    };
+    const now = args.now as number;
+    const readable = Boolean(args.readable);
+    const connection = await db.openDatabase();
+    const cal = readerCalendar();
+    const committed = await activate(
+        connection,
+        proposal.owner,
+        {
+            version: 2,
+            owner: proposal.owner,
+            document: proposal.document,
+            generation: proposal.generation,
+            request: proposal.request,
+            expected: proposal.intentHeads ?? [],
+            now,
+            zone: cal.zone,
+            mutation: {
+                Activate: {
+                    scope: proposal.scope,
+                    run: proposal.run,
+                    phase: proposal.phase,
+                    revision: proposal.projectionRevision,
+                    contentRevision: proposal.contentRevision,
+                    members: proposal.members,
+                    failed: proposal.failed,
+                },
+            },
+        },
+        () => readable
+    );
+    const nextPhase =
+        proposal.phase === "R" ? "F" : proposal.phase === "F" ? "P" : "R";
+    const resumeToken = committed.before.intent.resume ?? null;
+    return {
+        ticket: committed.key,
+        consumed: resumeToken,
+        nextPhase,
+    };
+};
+commandHandlers.list_recent_reading_receipts = async (args) => {
+    const { listRecentReadingReceipts } = await import("./readingContinuation/storage");
+    return listRecentReadingReceipts(
+        await db.openDatabase(),
+        (args.limit as number | undefined) ?? 10
+    );
+};
+commandHandlers.clear_reading_run = async (args) => {
+    const { clearReadingRun } = await import("./readingContinuation/storage");
+    await clearReadingRun(
+        await db.openDatabase(),
+        args.owner as string,
+        args.scope as string,
+        args.run as string
+    );
+};
+registerBrowserSmartFeedHandlers(commandHandlers);
+registerBrowserLanguageHandlers(commandHandlers);
 
 /**
  * Execute a browser command

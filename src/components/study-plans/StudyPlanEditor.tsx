@@ -6,7 +6,7 @@
  * - openspec/changes/establish-persistent-study-plans/tasks.md (C1-T09)
  */
 
-import React, { useState, useEffect, useRef, useId } from 'react';
+import React, { useState, useEffect, useRef, useId, useMemo } from 'react';
 import {
   ArrowLeft,
   FloppyDisk,
@@ -39,7 +39,14 @@ import {
   recoverInterruptedStudyJobs,
   listStudyGenerationJobs,
 } from '../../api/study-generation';
+import { updateStudyPlanLanguageLinkage } from '../../api/study-plans';
+import {
+  LanguageProfileSection,
+  PlanLanguageDisclosure,
+  type StudyPlanLanguageLinkage,
+} from './LanguageProfileSection';
 import { PlanOutline } from './PlanOutline';
+import { LearnerEvidenceSection } from './LearnerEvidenceSection';
 import { PlanNodeEditor } from './PlanNodeEditor';
 import { PlanSourceList } from './PlanSourceList';
 import { PlanVersionDiff } from './PlanVersionDiff';
@@ -48,6 +55,9 @@ import { CurriculumGenerator } from './CurriculumGenerator';
 import { StudyJobRecoveryList } from './StudyJobRecoveryList';
 import { StudyPlanProgress } from './evidence/StudyPlanProgress';
 import type { StudyPlanProgressProps } from './evidence/StudyPlanProgress';
+import { practiceScope } from '../../lib/study-plans/delayedPractice';
+import { adaptivePrerequisites } from '../../lib/study-plans/graph/adaptation';
+import { AdaptiveGraphPanel } from './graph/AdaptiveGraphPanel';
 import { StudyPlanGraphView } from './graph/StudyPlanGraphView';
 import {
   StudyPlanOutlineModeSwitch,
@@ -63,13 +73,25 @@ import { openStudySource } from '../../lib/study-plans/openStudySource';
 import { resolveAndVerifySources } from '../../lib/study-plans/addSourcesAndVerify';
 import { SourceScopePicker } from './SourceScopePicker';
 import { LessonView } from './lessons/LessonView';
+import { DelayedPracticePanel, IndependentPracticeDialog } from './lessons/DelayedPracticePanel';
+import { GoalLessonStart } from './lessons/GoalLessonStart';
+import { LessonContinuityPanel } from './lessons/LessonContinuityPanel';
+import {
+  continuationTopic, continuityKey, loadContinuity, saveContinuity,
+  type LessonContinuity, type TopicDisposition,
+} from '../../lib/study-plans/lessonContinuity';
 import type { SelectedSourceScope } from '../../types/studySource';
 import { useTabId } from '../common/Tabs/TabContent';
 import { Button } from '../md3/Button';
+import { useDialogFocus } from '../md3/Dialog';
 import { StudyPlansScrollContainer } from './StudyPlansScrollContainer';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { studyErrorMessage } from '../../lib/study-plans/studyErrorMessage';
 import { AssessmentList } from './assessments/AssessmentList';
+import { StudyReadingControls, useStudyReading } from './reading/StudyReadingControls';
+import { StudyQueueView } from './queue/StudyQueueView';
+import { startGuidedSegment } from '../../lib/study-plans/reading/trailController';
+import { getAssessmentBlueprintRevision, listAssessmentBlueprints } from '../../api/assessment-blueprints';
 import { WebResearchPanel } from './WebResearchPanel';
 import type { AssessmentConfigV1 } from '../../types/assessmentQuestions';
 import { t as translateRecentFeature, useI18n } from "../../lib/i18n";
@@ -78,6 +100,7 @@ import { t as translateRecentFeature, useI18n } from "../../lib/i18n";
 export interface StudyPlanEditorProps {
   planDetail: StudyPlanDetail;
   initialNodeId?: string;
+  openLessonInitially?: boolean;
   onBack: () => void;
   onOpenSource?: (sourceRefId: string, resolution?: StudySourceResolution) => void;
   onOpenPlanHome?: () => void;
@@ -93,6 +116,7 @@ type EditorTab = 'outline' | 'sources' | 'assessments' | 'diff' | 'history' | 'p
 export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
   planDetail,
   initialNodeId,
+  openLessonInitially = false,
   onBack,
   onOpenSource,
   onOpenPlanHome,
@@ -151,21 +175,6 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
   const learningOrder = orderedStudyNodes.ok
     ? orderedStudyNodes.value.orderedNodes
     : [...nodes].filter((node) => node.included).sort((a, b) => a.position - b.position);
-  const unfinishedNodes = learningOrder.filter((node) => {
-    const activity = planDetail.activityByNodeId[node.nodeId] ?? 'not-started';
-    return activity !== 'completed' && activity !== 'skipped';
-  });
-  const nextStudyNode = unfinishedNodes.find((node) =>
-    node.sourceRefIds.some((refId) => planDetail.sourceRefs[refId]?.status !== 'missing')
-  ) ?? unfinishedNodes[0];
-  const isContinuingTopic = nextStudyNode &&
-    planDetail.activityByNodeId[nextStudyNode.nodeId] === 'in-progress';
-  const nextStudySourceRefId = nextStudyNode?.sourceRefIds.find(
-    (refId) => planDetail.sourceRefs[refId]?.status !== 'missing'
-  );
-  const nextStudySourceTitle = nextStudySourceRefId
-    ? planDetail.sourceRefs[nextStudySourceRefId]?.ref?.documentTitle
-    : undefined;
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
     planDetail.version.nodes.find((node) => node.nodeId === initialNodeId)?.nodeId ??
     planDetail.version.nodes[0]?.nodeId ?? null
@@ -185,6 +194,14 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
   const [showPublishDiffModal, setShowPublishDiffModal] = useState(false);
   const [lockConflictsAcknowledged, setLockConflictsAcknowledged] = useState(false);
 
+  // Optional language profile linkage (plan-level, independent of draft edits).
+  const [languageLinkage, setLanguageLinkage] = useState<StudyPlanLanguageLinkage>({
+    languageProfileId: planDetail.plan.languageProfileId ?? null,
+    targetProficiency: planDetail.plan.targetProficiency ?? null,
+    languageFocus: planDetail.plan.languageFocus ?? null,
+  });
+  const [isSavingLinkage, setIsSavingLinkage] = useState(false);
+
   // Curriculum generator & interrupted jobs state
   const [isGeneratorOpen, setIsGeneratorOpen] = useState(false);
   const [recoveryJob, setRecoveryJob] = useState<StudyGenerationJob>();
@@ -196,7 +213,54 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
     tagIds: [],
   });
   const [isVerifying, setIsVerifying] = useState(false);
-  const [showLessonModal, setShowLessonModal] = useState(false);
+  const [independentPractice, setIndependentPractice] = useState<{versionId:string; nodeId:string}|null>(null);
+  const independentTopic = independentPractice?.versionId===planDetail.version.id && !isDirty
+    ? planDetail.version.nodes.find(node => node.nodeId===independentPractice.nodeId && practiceScope(planDetail,node))
+    : undefined;
+  const [showLessonModal, setShowLessonModal] = useState(() =>
+    openLessonInitially && planDetail.version.nodes.some((node) => node.nodeId === initialNodeId && node.included)
+  );
+  const lessonDialogRef = useDialogFocus(Boolean(showLessonModal && selectedNodeId),
+    () => setShowLessonModal(false), undefined, { priority: 100 });
+  const learningKey = continuityKey(planDetail);
+  const [graphRevision, setGraphRevision] = useState(0);
+  const personalPrerequisites = useMemo(() => adaptivePrerequisites(planDetail).slice(planDetail.version.prerequisites.length),
+    [planDetail, graphRevision]);
+  const [learningProgress, setLearningProgress] = useState(() => ({
+    detail: planDetail, state: loadContinuity(planDetail), error: false,
+  }));
+  const diskContinuity = useMemo(() => loadContinuity(planDetail), [planDetail]);
+  const continuity = learningProgress.detail === planDetail ? learningProgress.state : diskContinuity;
+  const rememberContinuity = (state: LessonContinuity) => {
+    setLearningProgress({ detail: planDetail, state, error: !saveContinuity(planDetail, state) });
+  };
+  const resumeTopic = continuationTopic(planDetail, learningOrder, continuity);
+  const unfinishedNodes = learningOrder.filter((node) => {
+    const activity = planDetail.activityByNodeId[node.nodeId] ?? 'not-started';
+    return !Object.hasOwn(continuity.topics, node.nodeId) && activity !== 'completed' && activity !== 'skipped';
+  });
+  const nextStudyNode = unfinishedNodes.find(node => node.nodeId === continuity.last)
+    ?? unfinishedNodes.find((node) => node.sourceRefIds.some((refId) => planDetail.sourceRefs[refId]?.status !== 'missing')
+  ) ?? unfinishedNodes[0];
+  const isContinuingTopic = nextStudyNode &&
+    planDetail.activityByNodeId[nextStudyNode.nodeId] === 'in-progress';
+  const nextStudySourceRefId = nextStudyNode?.sourceRefIds.find(
+    (refId) => planDetail.sourceRefs[refId]?.status !== 'missing'
+  );
+  const nextStudySourceTitle = nextStudySourceRefId
+    ? planDetail.sourceRefs[nextStudySourceRefId]?.ref?.documentTitle
+    : undefined;
+
+  useEffect(() => {
+    if (!openLessonInitially || !initialNodeId
+        || !planDetail.version.nodes.some(node => node.included && node.nodeId === initialNodeId)) return;
+    const stored = loadContinuity(planDetail);
+    if (stored.last === initialNodeId) return;
+    const state = { ...stored, last: initialNodeId };
+    setLearningProgress({ detail: planDetail, state, error: !saveContinuity(planDetail, state) });
+  // The tab-entry ride-along is recorded once per explicit initial topic and plan revision.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [learningKey, openLessonInitially, initialNodeId]);
   const draftVersionId = planDetail.plan.draftVersionId;
   const [interruptedJobs, setInterruptedJobs] = useState<StudyGenerationJob[]>([]);
 
@@ -228,6 +292,20 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
     setPrerequisites(planDetail.version.prerequisites);
     setIsDirty(false);
   }, [planDetail.version.id, planDetail.version.state, planDetail.plan.revision]);
+
+  useEffect(() => {
+    setLanguageLinkage({
+      languageProfileId: planDetail.plan.languageProfileId ?? null,
+      targetProficiency: planDetail.plan.targetProficiency ?? null,
+      languageFocus: planDetail.plan.languageFocus ?? null,
+    });
+  }, [
+    planDetail.plan.id,
+    planDetail.plan.revision,
+    planDetail.plan.languageProfileId,
+    planDetail.plan.targetProficiency,
+    planDetail.plan.languageFocus,
+  ]);
 
   useEffect(() => {
     if (!isEditingPlanTitle) setPlanTitleDraft(planDetail.plan.title);
@@ -290,8 +368,25 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
   };
 
   const handleStartLesson = (nodeId: string) => {
+    if (!planDetail.version.nodes.some(node => node.included && node.nodeId === nodeId)) return;
+    rememberContinuity({ ...continuity, last: nodeId });
     setSelectedNodeId(nodeId);
     setShowLessonModal(true);
+  };
+
+  const setLessonDisposition = (nodeId: string, disposition?: TopicDisposition) => {
+    const topics = { ...continuity.topics };
+    if (disposition) topics[nodeId] = disposition;
+    else delete topics[nodeId];
+    const state = { ...continuity, topics };
+    if (disposition) {
+      const currentPosition = learningOrder.findIndex(node => node.nodeId === nodeId);
+      const next = continuationTopic(planDetail, learningOrder.slice(currentPosition + 1), state)
+        ?? continuationTopic(planDetail, learningOrder, state);
+      state.last = next?.nodeId ?? null;
+    }
+    rememberContinuity(state);
+    if (disposition) setShowLessonModal(false);
   };
 
   const handleLessonPractice = (nodeId: string) => {
@@ -305,6 +400,32 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
       knowledgePolicy: authority.kind === 'model-only' ? 'model-only' : 'source-only',
     }, translateRecentFeature('studyPlans.lesson.practiceTitle', { topic: topic?.title ?? planDetail.plan.title }));
   };
+
+  const handleReadingCheck = async (nodeId: string) => {
+    const { plan, version } = planDetail;
+    const candidates = await listAssessmentBlueprints(plan.id).catch(() => []);
+    const readyChecks = candidates.filter((row) => row.state === 'ready' && row.lifecycle === 'active' &&
+      row.mode === 'practice' && row.questionCount <= 5 && row.currentRevisionId).slice(0, 6);
+    const prepared = await Promise.all(readyChecks.map(({ currentRevisionId }) =>
+      getAssessmentBlueprintRevision(currentRevisionId!).catch(() => null),
+    ));
+    const existing = prepared.find((entry) => entry?.revision.planVersionId === version.id &&
+      entry.revision.config.knowledgePolicy === 'source-only' && entry.revision.config.topicTargets.length === 1 &&
+      entry.revision.config.topicTargets[0].nodeId === nodeId);
+    if (existing) {
+      onOpenAssessmentBuilder?.(plan.id, version.id, existing.revision.id);
+      return;
+    }
+    const topic = nodes.find((node) => node.nodeId === nodeId);
+    onOpenAssessmentBuilder?.(plan.id, version.id, undefined, {
+      ...assessmentConfigForTopic(nodeId),
+      mode: 'practice', requestedCount: 3, timeLimitSeconds: null,
+      typeWeights: { 'single-select': 2, 'multi-select': 0, cloze: 1, 'short-answer': 0, essay: 0 },
+    }, translateRecentFeature('studyPlans.lesson.practiceTitle', { topic: topic?.title ?? plan.title }));
+  };
+  const reading = useStudyReading(planDetail, originTabId, onOpenAssessmentBuilder ? (id) => void handleReadingCheck(id) : undefined);
+  const readingAssignmentFor = (topicId: string, documentId: string) =>
+    reading.trail?.manifest.assignments.find((item) => item.topicId === topicId && item.documentId === documentId);
 
   const handleOpenSource = (refId: string, resolution = planDetail.sourceRefs[refId]) => {
     if (onOpenSource) {
@@ -341,6 +462,29 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
       setErrorBanner(studyErrorMessage(err, translateRecentFeature("studyPlans.ui.could-not-verify-sources-che.11dc35cc")));
     } finally {
       setIsVerifying(false);
+    }
+  };
+
+  const handleSaveLanguageLinkage = async () => {
+    if (isSavingLinkage) return;
+    setIsSavingLinkage(true);
+    setErrorBanner(null);
+    try {
+      await updateStudyPlanLanguageLinkage(
+        planDetail.plan.id,
+        languageLinkage.languageProfileId,
+        languageLinkage.targetProficiency,
+        languageLinkage.languageFocus?.freeText?.trim()
+          ? { freeText: languageLinkage.languageFocus.freeText.trim() }
+          : null
+      );
+      setSaveSuccessNotice('Language profile settings saved.');
+      void selectPlan(planDetail.plan.id, planDetail.version.id)
+        .catch(() => setErrorBanner(translateRecentFeature("studyPlans.ui.could-not-reload-the-saved-d.dc93c7ff")));
+    } catch (err: unknown) {
+      setErrorBanner(studyErrorMessage(err, 'Could not save language profile settings.'));
+    } finally {
+      setIsSavingLinkage(false);
     }
   };
 
@@ -594,6 +738,18 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
               <span>{translateRecentFeature("studyPlans.ui.plan-home.de5b1d7a")}</span>
             </Button>
           )}
+          {selectedNodeId && nodes.some((node) => node.nodeId === selectedNodeId && node.included) && (
+                <Button
+                  variant="outlined"
+                  size="sm"
+                  onClick={() => handleStartLesson(selectedNodeId)}
+                  disabled={isVerifying}
+                  aria-label={translateRecentFeature("studyPlans.ui.start-lesson-for-the-selecte.9618b7ab")}
+                >
+                  <Sparkle size={16} />
+                  <span>{translateRecentFeature("studyPlans.ui.start-lesson.a198f27f")}</span>
+                </Button>
+              )}
           {isDraft && (
             <>
               {planDetail.version.knowledgeAuthority.kind !== 'library' && (
@@ -606,18 +762,6 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
                 >
                   <Link size={16} />
                   <span>{isVerifyPanelOpen ? translateRecentFeature("studyPlans.ui.close-verification.6fc3d488") : translateRecentFeature("studyPlans.ui.add-sources-and-verify.448fd354")}</span>
-                </Button>
-              )}
-              {selectedNodeId && (
-                <Button
-                  variant="outlined"
-                  size="sm"
-                  onClick={() => handleStartLesson(selectedNodeId)}
-                  disabled={isVerifying}
-                  aria-label={translateRecentFeature("studyPlans.ui.start-lesson-for-the-selecte.9618b7ab")}
-                >
-                  <Sparkle size={16} />
-                  <span>{translateRecentFeature("studyPlans.ui.start-lesson.a198f27f")}</span>
                 </Button>
               )}
               {planDetail.plan.currentVersion > 0 && (
@@ -676,6 +820,32 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
       </div>
     </div>
 
+      {/* Optional Language Profile Linkage */}
+      <PlanLanguageDisclosure key={planDetail.plan.id} profileId={planDetail.plan.languageProfileId ?? null}>
+        <LanguageProfileSection
+          value={languageLinkage}
+          onChange={setLanguageLinkage}
+          disabled={isSavingLinkage}
+        />
+        <div className="flex items-center justify-end gap-2">
+          <Button
+            variant="tonal"
+            size="sm"
+            disabled={isSavingLinkage}
+            onClick={() => void handleSaveLanguageLinkage()}
+          >
+            {isSavingLinkage ? (
+              <SpinnerGap size={16} className="animate-spin" />
+            ) : (
+              <CheckCircle size={16} />
+            )}
+            <span>
+              {isSavingLinkage ? 'Saving…' : 'Save language settings'}
+            </span>
+          </Button>
+        </div>
+      </PlanLanguageDisclosure>
+
       {isVerifyPanelOpen && (
         <section aria-label={translateRecentFeature("studyPlans.ui.add-sources-and-verify.448fd354")} className="rounded-xl border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800 p-4 space-y-3">
           <div className="text-xs text-surface-600 dark:text-surface-300">
@@ -703,18 +873,35 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
           <div
             role="dialog"
             aria-modal="true"
+            ref={lessonDialogRef}
+            tabIndex={-1}
             aria-label={planDetail.version.nodes.find((node) => node.nodeId === selectedNodeId)?.title ?? translateRecentFeature("i18nAudit.ui.lesson.e576e3fa")}
-            className="adaptive-dialog-panel adaptive-dialog-centered study-plans-dialog-wide w-full max-w-3xl overflow-y-auto rounded-3xl"
+            className="adaptive-dialog-panel adaptive-dialog-centered study-plans-dialog-wide study-plans-visual-dialog w-full max-w-[1500px] overflow-y-auto rounded-3xl"
           >
             <LessonView
+              key={JSON.stringify([learningKey, selectedNodeId])}
               planDetail={planDetail}
               nodeId={selectedNodeId}
               onClose={() => setShowLessonModal(false)}
               onHandoff={onOpenAssessmentBuilder ? () => handleLessonPractice(selectedNodeId) : undefined}
+              onStartingPointChoice={(choice) => setLessonDisposition(selectedNodeId, choice)}
             />
           </div>
         </div>
       )}
+
+      {independentTopic&&<IndependentPracticeDialog
+        key={JSON.stringify([learningKey,independentTopic.nodeId,practiceScope(planDetail,independentTopic)])}
+        detail={planDetail} topic={independentTopic} onClose={()=>setIndependentPractice(null)} />}
+      <DelayedPracticePanel key={planDetail.version.id} detail={planDetail} />
+      {!isDirty && <GoalLessonStart key={learningKey} detail={planDetail} onStart={handleStartLesson}/>}
+      <LessonContinuityPanel state={continuity} topics={learningOrder} resume={resumeTopic}
+        onOpen={handleStartLesson} onPractice={onOpenAssessmentBuilder ? handleLessonPractice : undefined}
+        canPractice={topic => planDetail.version.knowledgeAuthority.kind === 'model-only'
+          || topic.sourceRefIds.some(id => planDetail.sourceRefs[id]?.status === 'current')}
+        onRestore={nodeId => setLessonDisposition(nodeId)}
+        error={learningProgress.detail === planDetail && learningProgress.error} />
+      <StudyReadingControls detail={planDetail} topic={selectedNode} reading={reading} />
 
       {!isDraft && (
         nextStudyNode ? (
@@ -747,6 +934,10 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
               <span>{nextStudySourceRefId ? translateRecentFeature("audio.openSource") : translateRecentFeature("studyPlans.ui.browse-sources.c7e5e594")}</span>
             </Button>
           </section>
+        ) : Object.keys(continuity.topics).length > 0 ? (
+          <p className="text-sm text-surface-500">
+            Remaining topics set aside? Restore them from Lesson progress to put them back on your path.
+          </p>
         ) : (
           <div role="status" className="flex items-start gap-2 p-4 rounded-xl border border-emerald-500/25 bg-emerald-500/5 text-sm">
             <CheckCircle size={18} weight="fill" className="mt-0.5 text-emerald-600 dark:text-emerald-400" />
@@ -758,6 +949,8 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
           </div>
         )
       )}
+
+      <LearnerEvidenceSection planDetail={planDetail} />
 
       {/* Interrupted Jobs Recovery Banner */}
       {interruptedJobs.length > 0 && (
@@ -903,11 +1096,37 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
 
       {/* Main Tab Panels */}
       {activeTab === 'outline' && (
-        outlineMode === 'graph' ? (
+        outlineMode === 'queue' ? (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <StudyPlanOutlineModeSwitch mode="queue" onChangeMode={handleOutlineModeChange} />
+            </div>
+            <StudyQueueView
+              planDetail={planDetail}
+              onStartGuidedReading={(entry, overview) => {
+                void startGuidedSegment(planDetail, entry, overview, originTabId, () => {
+                  void selectPlan(planDetail.plan.id, planDetail.version.id);
+                });
+              }}
+              onInspectNode={(nodeId) => {
+                setSelectedNodeId(nodeId);
+                handleOutlineModeChange('list');
+              }}
+              onOpenGraph={() => handleOutlineModeChange('graph')}
+              onOpenAssessments={() => setActiveTab('assessments')}
+            />
+          </div>
+        ) : outlineMode === 'graph' ? (
+          <div className="min-w-0 space-y-3">
+          {isDirty ? <p className="text-sm text-muted-foreground">{translateRecentFeature("studyPlans.adaptiveGraph.saveDraft")}</p>
+            : planDetail.version.nodes.filter(n => n.included && n.nodeId === selectedNode?.nodeId).map(n =>
+              <AdaptiveGraphPanel key={JSON.stringify([learningKey,n.nodeId,n.title,n.learningObjectives,n.sourceRefIds])}
+                detail={planDetail} node={n} onLinksChange={()=>setGraphRevision(x=>x+1)}/>)}
           <StudyPlanGraphView
             planDetail={planDetail}
             nodes={nodes}
             prerequisites={prerequisites}
+            personalPrerequisites={isDirty ? undefined : personalPrerequisites}
             selectedNodeId={selectedNodeId}
             onSelectNode={setSelectedNodeId}
             onChangeNodes={handleNodesChange}
@@ -916,11 +1135,19 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
             onChangeActivity={handleActivityChange}
             onStartLesson={handleStartLesson}
             onStartPractice={onOpenAssessmentBuilder ? handleLessonPractice : undefined}
+            onStartIndependentPractice={nodeId=>setIndependentPractice({versionId:planDetail.version.id,nodeId})}
+            canStartIndependentPractice={nodeId=>!isDirty&&planDetail.version.nodes.some(node=>
+              node.nodeId===nodeId&&practiceScope(planDetail,node)!==null)}
+            readingActionLabel={(topicId, documentId) => (documentId ? readingAssignmentFor(topicId, documentId) : reading.canOpen(topicId))
+              ? reading.label(topicId) : undefined}
+            onOpenReading={(topicId, documentId) => void reading.open(topicId, documentId ? readingAssignmentFor(topicId, documentId)?.id : undefined)}
+            readingBusy={Boolean(reading.status)}
             onOpenSource={handleOpenSource}
             isReadOnly={!isDraft}
             mode="graph"
             onChangeMode={handleOutlineModeChange}
           />
+          </div>
         ) : (
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">
@@ -942,12 +1169,19 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
                   onChangeNodes={handleNodesChange}
                   onChangeNode={handleNodeUpdate}
                   onStartLesson={handleStartLesson}
+                  onOpenReading={(topicId) => void reading.open(topicId)}
+                  readingActionLabel={(topicId) => reading.canOpen(topicId) ? reading.label(topicId) : undefined}
                   isReadOnly={!isDraft}
                 />
               </div>
 
               {/* Right: Selected Node Editor */}
-              <div className="lg:col-span-7">
+              <div className="lg:col-span-7 space-y-3">
+                {selectedNode && reading.canOpen(selectedNode.nodeId) && (
+                  <Button variant="tonal" size="sm" disabled={Boolean(reading.status)} onClick={() => void reading.open(selectedNode.nodeId)}>
+                    {reading.label(selectedNode.nodeId)}
+                  </Button>
+                )}
                 {selectedNode ? (
                   <PlanNodeEditor
                     node={selectedNode}
@@ -1049,10 +1283,7 @@ export const StudyPlanEditor: React.FC<StudyPlanEditorProps> = ({
             onOpenSource={(refId) => {
               if (refId) handleOpenSource(refId);
             }}
-            onOpenLesson={(nodeId) => {
-              setSelectedNodeId(nodeId);
-              setShowLessonModal(true);
-            }}
+            onOpenLesson={handleStartLesson}
             onProposeCards={onProposeCards}
           />
       </div>

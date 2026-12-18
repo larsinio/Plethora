@@ -14,10 +14,10 @@ export interface GeneratedHelpIndex {
 
 export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
   "version": "1.0.0",
-  "corpusHash": "sha256:371b4c070ff4cb267a9f1db05110b489036458104752f878f5de5f4fbb187831",
-  "generatedAt": "2026-11-12T21:04:12.502Z",
-  "totalDocs": 76,
-  "totalChunks": 229,
+  "corpusHash": "sha256:9384f88310e83166e269415e4740e4950f77fff1a0f7645b2b1e43f3ef31c02f",
+  "generatedAt": "2026-11-26T10:11:47.370Z",
+  "totalDocs": 77,
+  "totalChunks": 232,
   "aliasMap": {
     "incremental reading philosophy & workflow": "concepts.incremental_reading",
     "incremental reading": "concepts.incremental_reading",
@@ -182,6 +182,12 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
     "ios capabilities": "platform.mobile_ios",
     "ios feature matrix": "platform.mobile_ios",
     "platform gating": "platform.mobile_ios",
+    "wearable health and learning insights": "platform.wearable_health_insights",
+    "sleep chart": "platform.wearable_health_insights",
+    "health vault": "platform.wearable_health_insights",
+    "wearables": "platform.wearable_health_insights",
+    "health connect": "platform.wearable_health_insights",
+    "learning insights": "platform.wearable_health_insights",
     "queue composition sliders": "queue.composition",
     "queue mix": "queue.composition",
     "content balance": "queue.composition",
@@ -297,7 +303,9 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
     "fullscreen review": "review.zen_mode",
     "distraction free review": "review.zen_mode",
     "focus mode": "review.zen_mode",
-    "plethora adaptive algorithm (3d sinc)": "scheduler.adaptive",
+    "sm-18 algorithm (3d sinc)": "scheduler.adaptive",
+    "sm-18": "scheduler.adaptive",
+    "sm18": "scheduler.adaptive",
     "plethora adaptive": "scheduler.adaptive",
     "adaptive": "scheduler.adaptive",
     "sinc matrix": "scheduler.adaptive",
@@ -871,7 +879,7 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
         "intro": "# Anki Deck Import (.apkg)",
         "Purpose": "Enables total migration of Anki flashcard decks, card styling templates, audio recordings, images, and card repetition histories into Plethora.",
         "User-Facing Behavior": "- Unpacks compressed `.apkg` zip archive and inspects internal SQLite `collection.anki2` database.\n- Displays deck hierarchy, card count, note types, and media asset summary before import confirmation.\n- Converts Cloze deletions (`{{c1::answer}}`), MathJax/KaTeX formulas, and image assets seamlessly.",
-        "Exact Behavioral Rules": "1. Maps Anki note models (Basic, Cloze, Reverse) to Plethora `CardType` structures.\n2. Extracts media files (audio MP3, WebP, PNG) into the local asset storage folder.\n3. Converts Anki stability/difficulty/interval values into FSRS-6 / Plethora Adaptive state parameters so due dates remain consistent.",
+        "Exact Behavioral Rules": "1. Maps Anki note models (Basic, Cloze, Reverse) to Plethora `CardType` structures.\n2. Extracts media files (audio MP3, WebP, PNG) into the local asset storage folder.\n3. Converts Anki stability/difficulty/interval values into FSRS-6 / SM-18 state parameters so due dates remain consistent.",
         "Rationale": "No user should be forced to abandon their hard-earned spaced repetition memory stability when switching to Plethora's incremental reading environment.",
         "Settings & Defaults": "| Key | Default | Description |\n| :--- | :--- | :--- |\n| `import.anki.preserveScheduling` | `true` | Retain historical ease factors and review intervals |\n| `import.anki.importMedia` | `true` | Extract and link audio and image files |",
         "Platform Behavior": "- **All Platforms**: Fast native unpacking with progress indicator."
@@ -1852,7 +1860,50 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
         "Exact Behavioral Rules": "1. A registry entry without a platform column means available on that\n   platform — desktop and Android behavior is frozen by a regression\n   snapshot test.\n2. Unknown capability id → fail closed + dev-mode console error.\n3. `apkInstallClass` capabilities are unavailable on all platforms when\n   `BUILD_PROFILE === \"store\"`.\n4. The doc matrix below is generated from the registry and verified by\n   `iosCapabilitiesDoc.test.ts`; edit the registry, then regenerate.",
         "Rationale": "The registry keeps platform-specific controls predictable while preserving the core learning workflow across phone and tablet form factors.",
         "Settings & Defaults": "| Key | Default | Description |\n| :--- | :--- | :--- |\n| `platform.unavailable.*` (i18n) | — | Reason strings for marked-unavailable surfaces, all six locales. |",
-        "Platform Behavior": "- **iOS**: matrix below applies; protected core workflow fully available.\n- **Android / Desktop / Web**: unchanged shipped behavior (snapshot-enforced),\n  with the sanctioned §2 fixes (screenshot source hidden on mobile,\n  NotebookLM/extension-server desktop-only).\n\n<!-- BEGIN GENERATED MATRIX -->\n| Capability id | Kind | iOS | Android | Desktop | Web/PWA |\n| --- | --- | --- | --- | --- | --- |\n| `core_import` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `core_read` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `core_extract` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `core_remember` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `core_review` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `tab_dashboard` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_queue` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_review` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_documents` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_settings` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_extracts` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_image_registry` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_doc_qa` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_rss` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_newsletter` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_analytics` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_podcast` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_audiobook` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_knowledge_sphere` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_notebooklm` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `tts_android_adapter` |  | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` | `❌ unsupported_platform` |\n| `app_updater` | apk-install-class | `❌ unsupported_platform` | ✅ | ✅ | `❌ unsupported_platform` |\n| `import_screenshot` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | ✅ |\n| `browser_extension_server` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `notebooklm_cli` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `apk_install` | apk-install-class | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` | `❌ unsupported_platform` |\n| `desktop_capture_dom` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `share_extension_inbox` |  | ✅ | ✅ | `❌ unsupported_platform` | `❌ unsupported_platform` |\n| `on_device_ai_gemini_nano` |  | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` | `❌ unsupported_platform` |\n| `on_device_ai_apple_foundation` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `apple_speech_transcription` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `import_document_scan` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `import_photo_library` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `apple_spotlight_search` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `on_device_ai_apple_coreai` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n<!-- END GENERATED MATRIX -->"
+        "Platform Behavior": "- **iOS**: matrix below applies; protected core workflow fully available.\n- **Android / Desktop / Web**: unchanged shipped behavior (snapshot-enforced),\n  with the sanctioned §2 fixes (screenshot source hidden on mobile,\n  NotebookLM/extension-server desktop-only).\n\n<!-- BEGIN GENERATED MATRIX -->\n| Capability id | Kind | iOS | Android | Desktop | Web/PWA |\n| --- | --- | --- | --- | --- | --- |\n| `core_import` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `core_read` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `core_extract` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `core_remember` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `core_review` | **protected** | ✅ | ✅ | ✅ | ✅ |\n| `tab_dashboard` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_queue` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_review` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_documents` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_settings` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_extracts` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_image_registry` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_doc_qa` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_rss` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_newsletter` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_analytics` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_learning_insights` |  | ✅ | ✅ | ✅ | `❌ unsupported_platform` |\n| `tab_podcast` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_audiobook` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_knowledge_sphere` |  | ✅ | ✅ | ✅ | ✅ |\n| `tab_notebooklm` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `tts_android_adapter` |  | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` | `❌ unsupported_platform` |\n| `app_updater` | apk-install-class | `❌ unsupported_platform` | ✅ | ✅ | `❌ unsupported_platform` |\n| `import_screenshot` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | ✅ |\n| `browser_extension_server` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `notebooklm_cli` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `apk_install` | apk-install-class | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` | `❌ unsupported_platform` |\n| `desktop_capture_dom` |  | `❌ unsupported_platform` | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `share_extension_inbox` |  | ✅ | ✅ | `❌ unsupported_platform` | `❌ unsupported_platform` |\n| `on_device_ai_gemini_nano` |  | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` | `❌ unsupported_platform` |\n| `on_device_ai_apple_foundation` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `apple_speech_transcription` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `import_document_scan` |  | ✅ | ✅ | ✅ | `❌ unsupported_platform` |\n| `import_photo_library` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `apple_spotlight_search` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n| `on_device_ai_apple_coreai` |  | ✅ | `❌ unsupported_platform` | ✅ | `❌ unsupported_platform` |\n<!-- END GENERATED MATRIX -->"
+      }
+    },
+    {
+      "id": "platform.wearable_health_insights",
+      "title": "Wearable Health and Learning Insights",
+      "domain": "platform",
+      "status": "implemented",
+      "platforms": [
+        "desktop-macos",
+        "desktop-windows",
+        "desktop-linux",
+        "mobile-android",
+        "mobile-ios"
+      ],
+      "summary": "Review local sleep, nap, and biometric history alongside study activity in the native app.",
+      "how_to": "Open Learning Insights. Log sleep by hand, import a health file, or check provider availability under Data Sources.",
+      "why": "Sleep history and paired review data can show personal patterns when enough records are available.",
+      "aliases": [
+        "sleep chart",
+        "health vault",
+        "wearables",
+        "health connect",
+        "learning insights"
+      ],
+      "settings": [
+        "integrations.health.local",
+        "integrations.health.providers",
+        "integrations.health.priority",
+        "integrations.health.transfer",
+        "integrations.health.privacy"
+      ],
+      "actions": [],
+      "related": [
+        "platform.mobile_android",
+        "platform.mobile_ios"
+      ],
+      "filePath": "docs/product/features/platform/wearable-health-insights.md",
+      "sections": {
+        "intro": "# Wearable Health and Learning Insights",
+        "Purpose": "View sleep history together with your own learning activity in the native app.",
+        "User-Facing Behavior": "Open **Learning Insights** on desktop or mobile. Start with **Log sleep**, or use **Data Sources → Import Wearable Data** to import original wearable exports (`.zip`, `.xml`, `.csv`, `.json`) from Apple Health, Garmin, Oura, WHOOP, Google Takeout / Fitbit, Samsung Health, Withings, RingConn, or Polar Nightly Recharge, as well as generic CSVs via the **CSV Column Mapping Wizard** and passphrase-protected `.plethora-health.enc` bundles. Use **How to export** for per-provider export steps and limitations, and **Import history** to review or delete individual import batches. **Sample data** lets you explore the charts using a temporary synthetic dataset.\n\n**Sleep Chart** shows sleep by wake date, recorded stages, gaps in coverage, and optional study sessions. Select a date to see the source and any conflicts. Manage which source takes priority in **Settings → Integrations → Health & Wearables**.\n\n**Learning Performance** compares sleep and study activity when enough data is available. Use the Study Plan filter to narrow the report. **Personal Patterns → Inspect evidence** shows sample counts, coverage, and limitations for each available association. Exploratory alertness estimates and personal associations are for reflection.",
+        "Exact Behavioral Rules": "Provider availability depends on device support, permissions, and the provider’s approval and configuration. After connecting a source, use **Sync now** to request new records. Disconnect stops future syncs and keeps imported records. Use Health privacy and deletion to remove the records or wipe the local vault. Exported files are managed separately.",
+        "Rationale": "Local analysis keeps health history separate from the learning library. The evidence view explains how much data supports each observed association."
       }
     },
     {
@@ -2956,7 +3007,7 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
     },
     {
       "id": "scheduler.adaptive",
-      "title": "Plethora Adaptive Algorithm (3D SInc)",
+      "title": "SM-18 Algorithm (3D SInc)",
       "domain": "scheduling",
       "status": "implemented",
       "platforms": [
@@ -2966,10 +3017,12 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
         "mobile-android",
         "mobile-ios"
       ],
-      "summary": "Complete 212KB Rust implementation of the Plethora Adaptive scheduler with 3D Stability Increase (SInc) matrix, D-Factor, and Retrievability calculations.",
-      "how_to": "Open Settings → Learning → Spaced Repetition Algorithm and select Plethora Adaptive.",
-      "why": "Plethora Adaptive features a continuous 3D SInc interpolation matrix across Difficulty, Stability, and Retrievability based on decades of empirical memory research.",
+      "summary": "Complete 212KB Rust implementation of the SM-18 scheduler with 3D Stability Increase (SInc) matrix, D-Factor, and Retrievability calculations.",
+      "how_to": "Open Settings → Learning → Spaced Repetition Algorithm and select SM-18.",
+      "why": "SM-18 features a continuous 3D SInc interpolation matrix across Difficulty, Stability, and Retrievability based on decades of empirical memory research.",
       "aliases": [
+        "sm-18",
+        "sm18",
         "plethora adaptive",
         "adaptive",
         "sinc matrix",
@@ -2993,7 +3046,7 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
       ],
       "filePath": "docs/product/features/scheduling/adaptive-algorithm.md",
       "sections": {
-        "intro": "# Plethora Adaptive Algorithm (3D SInc)",
+        "intro": "# SM-18 Algorithm (3D SInc)",
         "Purpose": "Provides a high-performance Rust implementation of the continuous 3D SInc adaptive spaced repetition engine.",
         "User-Facing Behavior": "- 6-grade rating scale (0-5) or simplified 4-button review interface.\n- Real-time display of A-Factor, D-Factor, Stability ($S$), and Retrievability ($R$).\n- Forgetting Index configuration (default 10%, meaning 90% expected recall).",
         "Exact Behavioral Rules": "1. Uses the 3D Stability Increase matrix $\\text{SInc}[D, S, R]$:\n   $$S_{n+1} = S_n \\times \\text{SInc}(D, S_n, R)$$\n2. Matrix entries are smoothed and updated continuously based on actual repetition outcomes.\n3. Post-lapse stability recovery accounts for previous memory traces rather than resetting intervals to 1 day.",
@@ -3113,7 +3166,7 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
         "mobile-android",
         "mobile-ios"
       ],
-      "summary": "Head-to-head algorithm arena comparing FSRS-6, Plethora Adaptive, and Plethora Precision recommendations with live coach advice.",
+      "summary": "Head-to-head algorithm arena comparing FSRS-6, SM-18, and SM-20 recommendations with live coach advice.",
       "how_to": "Toggle \"Algorithm Arena\" in Review Settings. During card review, an arena rail displays side-by-side interval comparisons.",
       "why": "Learners want empirical transparency into how different spaced repetition algorithms compute future due dates for the exact same card.",
       "aliases": [
@@ -3142,7 +3195,7 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
       "sections": {
         "intro": "# Algorithm Arena",
         "Purpose": "Enables simultaneous parallel evaluation of multiple spaced repetition algorithms on your actual personal review cards.",
-        "User-Facing Behavior": "- Displays the Arena Choice Rail at the bottom of the card review screen.\n- Shows live side-by-side calculated intervals:\n  - **FSRS-6**: e.g., \"14 days ($R = 90\\%$)\"\n  - **Plethora Adaptive**: e.g., \"12 days (SInc 2.41)\"\n  - **Plethora Precision**: e.g., \"16 days (Optimal load smoothed)\"\n- An intelligent Coach Badge highlights which algorithm is making the most statistically sound prediction for that card type.",
+        "User-Facing Behavior": "- Displays the Arena Choice Rail at the bottom of the card review screen.\n- Shows live side-by-side calculated intervals:\n  - **FSRS-6**: e.g., \"14 days ($R = 90\\%$)\"\n  - **SM-18**: e.g., \"12 days (SInc 2.41)\"\n  - **SM-20**: e.g., \"16 days (Optimal load smoothed)\"\n- An intelligent Coach Badge highlights which algorithm is making the most statistically sound prediction for that card type.",
         "Exact Behavioral Rules": "1. Every review grades all enabled engines simultaneously in shadow mode.\n2. The user can either let their primary engine decide or click a specific engine badge to override that repetition.\n3. Historical accuracy (Brier score and log loss) is tracked and plotted in Analytics.",
         "Rationale": "Removes the dogma around algorithm superiority by presenting transparent empirical data for your own learning material.",
         "Settings & Defaults": "| Key | Default | Description |\n| :--- | :--- | :--- |\n| `review.arena.enabled` | `false` | Enable live side-by-side algorithm comparison rail |",
@@ -4957,7 +5010,7 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
       "title": "Anki Deck Import (.apkg) › Behavioral Rules",
       "domain": "imports",
       "section": "Exact Behavioral Rules",
-      "content": "1. Maps Anki note models (Basic, Cloze, Reverse) to Plethora `CardType` structures.\n2. Extracts media files (audio MP3, WebP, PNG) into the local asset storage folder.\n3. Converts Anki stability/difficulty/interval values into FSRS-6 / Plethora Adaptive state parameters so due dates remain consistent.",
+      "content": "1. Maps Anki note models (Basic, Cloze, Reverse) to Plethora `CardType` structures.\n2. Extracts media files (audio MP3, WebP, PNG) into the local asset storage folder.\n3. Converts Anki stability/difficulty/interval values into FSRS-6 / SM-18 state parameters so due dates remain consistent.",
       "aliases": [
         "anki import",
         "apkg deck",
@@ -7156,6 +7209,100 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
       ],
       "actions": [],
       "filePath": "docs/product/features/platform/ios-capabilities.md"
+    },
+    {
+      "id": "platform.wearable_health_insights#summary",
+      "docId": "platform.wearable_health_insights",
+      "title": "Wearable Health and Learning Insights",
+      "domain": "platform",
+      "section": "Summary & How-To",
+      "content": "Title: Wearable Health and Learning Insights\nDomain: platform\nSummary: Review local sleep, nap, and biometric history alongside study activity in the native app.\nHow to use: Open Learning Insights. Log sleep by hand, import a health file, or check provider availability under Data Sources.\nRationale: Sleep history and paired review data can show personal patterns when enough records are available.\nAliases: sleep chart, health vault, wearables, health connect, learning insights\nSettings: integrations.health.local, integrations.health.providers, integrations.health.priority, integrations.health.transfer, integrations.health.privacy",
+      "aliases": [
+        "sleep chart",
+        "health vault",
+        "wearables",
+        "health connect",
+        "learning insights"
+      ],
+      "tags": [
+        "platform",
+        "integrations.health.local",
+        "integrations.health.providers",
+        "integrations.health.priority",
+        "integrations.health.transfer",
+        "integrations.health.privacy",
+        "sleep chart",
+        "health vault",
+        "wearables",
+        "health connect",
+        "learning insights"
+      ],
+      "platforms": [
+        "desktop-macos",
+        "desktop-windows",
+        "desktop-linux",
+        "mobile-android",
+        "mobile-ios"
+      ],
+      "actions": [],
+      "filePath": "docs/product/features/platform/wearable-health-insights.md"
+    },
+    {
+      "id": "platform.wearable_health_insights#rules",
+      "docId": "platform.wearable_health_insights",
+      "title": "Wearable Health and Learning Insights › Behavioral Rules",
+      "domain": "platform",
+      "section": "Exact Behavioral Rules",
+      "content": "Provider availability depends on device support, permissions, and the provider’s approval and configuration. After connecting a source, use **Sync now** to request new records. Disconnect stops future syncs and keeps imported records. Use Health privacy and deletion to remove the records or wipe the local vault. Exported files are managed separately.",
+      "aliases": [
+        "sleep chart",
+        "health vault",
+        "wearables",
+        "health connect",
+        "learning insights"
+      ],
+      "tags": [
+        "platform",
+        "rules"
+      ],
+      "platforms": [
+        "desktop-macos",
+        "desktop-windows",
+        "desktop-linux",
+        "mobile-android",
+        "mobile-ios"
+      ],
+      "actions": [],
+      "filePath": "docs/product/features/platform/wearable-health-insights.md"
+    },
+    {
+      "id": "platform.wearable_health_insights#rationale",
+      "docId": "platform.wearable_health_insights",
+      "title": "Wearable Health and Learning Insights › Purpose & Rationale",
+      "domain": "platform",
+      "section": "Rationale",
+      "content": "Local analysis keeps health history separate from the learning library. The evidence view explains how much data supports each observed association.",
+      "aliases": [
+        "sleep chart",
+        "health vault",
+        "wearables",
+        "health connect",
+        "learning insights"
+      ],
+      "tags": [
+        "platform",
+        "rationale",
+        "why"
+      ],
+      "platforms": [
+        "desktop-macos",
+        "desktop-windows",
+        "desktop-linux",
+        "mobile-android",
+        "mobile-ios"
+      ],
+      "actions": [],
+      "filePath": "docs/product/features/platform/wearable-health-insights.md"
     },
     {
       "id": "queue.composition#summary",
@@ -9599,11 +9746,13 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
     {
       "id": "scheduler.adaptive#summary",
       "docId": "scheduler.adaptive",
-      "title": "Plethora Adaptive Algorithm (3D SInc)",
+      "title": "SM-18 Algorithm (3D SInc)",
       "domain": "scheduling",
       "section": "Summary & How-To",
-      "content": "Title: Plethora Adaptive Algorithm (3D SInc)\nDomain: scheduling\nSummary: Complete 212KB Rust implementation of the Plethora Adaptive scheduler with 3D Stability Increase (SInc) matrix, D-Factor, and Retrievability calculations.\nHow to use: Open Settings → Learning → Spaced Repetition Algorithm and select Plethora Adaptive.\nRationale: Plethora Adaptive features a continuous 3D SInc interpolation matrix across Difficulty, Stability, and Retrievability based on decades of empirical memory research.\nAliases: plethora adaptive, adaptive, sinc matrix, adaptive algorithm\nSettings: scheduler.algorithm, scheduler.adaptive.forgettingIndex",
+      "content": "Title: SM-18 Algorithm (3D SInc)\nDomain: scheduling\nSummary: Complete 212KB Rust implementation of the SM-18 scheduler with 3D Stability Increase (SInc) matrix, D-Factor, and Retrievability calculations.\nHow to use: Open Settings → Learning → Spaced Repetition Algorithm and select SM-18.\nRationale: SM-18 features a continuous 3D SInc interpolation matrix across Difficulty, Stability, and Retrievability based on decades of empirical memory research.\nAliases: sm-18, sm18, plethora adaptive, adaptive, sinc matrix, adaptive algorithm\nSettings: scheduler.algorithm, scheduler.adaptive.forgettingIndex",
       "aliases": [
+        "sm-18",
+        "sm18",
         "plethora adaptive",
         "adaptive",
         "sinc matrix",
@@ -9613,6 +9762,8 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
         "scheduling",
         "scheduler.algorithm",
         "scheduler.adaptive.forgettingIndex",
+        "sm-18",
+        "sm18",
         "plethora adaptive",
         "adaptive",
         "sinc matrix",
@@ -9637,11 +9788,13 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
     {
       "id": "scheduler.adaptive#rules",
       "docId": "scheduler.adaptive",
-      "title": "Plethora Adaptive Algorithm (3D SInc) › Behavioral Rules",
+      "title": "SM-18 Algorithm (3D SInc) › Behavioral Rules",
       "domain": "scheduling",
       "section": "Exact Behavioral Rules",
       "content": "1. Uses the 3D Stability Increase matrix $\\text{SInc}[D, S, R]$:\n   $$S_{n+1} = S_n \\times \\text{SInc}(D, S_n, R)$$\n2. Matrix entries are smoothed and updated continuously based on actual repetition outcomes.\n3. Post-lapse stability recovery accounts for previous memory traces rather than resetting intervals to 1 day.",
       "aliases": [
+        "sm-18",
+        "sm18",
         "plethora adaptive",
         "adaptive",
         "sinc matrix",
@@ -9670,11 +9823,13 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
     {
       "id": "scheduler.adaptive#rationale",
       "docId": "scheduler.adaptive",
-      "title": "Plethora Adaptive Algorithm (3D SInc) › Purpose & Rationale",
+      "title": "SM-18 Algorithm (3D SInc) › Purpose & Rationale",
       "domain": "scheduling",
       "section": "Rationale",
       "content": "Accounts for the spacing effect and retrievability at the exact moment of repetition: reviewing when $R=0.9$ yields a different stability increase than reviewing when $R=0.6$.",
       "aliases": [
+        "sm-18",
+        "sm18",
         "plethora adaptive",
         "adaptive",
         "sinc matrix",
@@ -9925,7 +10080,7 @@ export const BUNDLED_HELP_INDEX: GeneratedHelpIndex = {
       "title": "Algorithm Arena",
       "domain": "scheduling",
       "section": "Summary & How-To",
-      "content": "Title: Algorithm Arena\nDomain: scheduling\nSummary: Head-to-head algorithm arena comparing FSRS-6, Plethora Adaptive, and Plethora Precision recommendations with live coach advice.\nHow to use: Toggle \"Algorithm Arena\" in Review Settings. During card review, an arena rail displays side-by-side interval comparisons.\nRationale: Learners want empirical transparency into how different spaced repetition algorithms compute future due dates for the exact same card.\nAliases: algorithm arena, arena, srs comparison, algorithm coach\nSettings: review.arena.enabled, review.arena.coachMode",
+      "content": "Title: Algorithm Arena\nDomain: scheduling\nSummary: Head-to-head algorithm arena comparing FSRS-6, SM-18, and SM-20 recommendations with live coach advice.\nHow to use: Toggle \"Algorithm Arena\" in Review Settings. During card review, an arena rail displays side-by-side interval comparisons.\nRationale: Learners want empirical transparency into how different spaced repetition algorithms compute future due dates for the exact same card.\nAliases: algorithm arena, arena, srs comparison, algorithm coach\nSettings: review.arena.enabled, review.arena.coachMode",
       "aliases": [
         "algorithm arena",
         "arena",

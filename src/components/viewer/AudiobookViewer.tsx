@@ -1,3 +1,7 @@
+import { useSessionPlayback } from "../../lib/learning-runtime/useSessionSurface";
+import { useActiveLearningSpan } from "../../lib/learning-runtime/useActiveLearningSpan";
+import { captureSessionAudio } from "../../lib/learning-runtime/sessionMedia";
+import { useTabId as useSessionAudioTabId } from "../common/Tabs/TabContent";
 /**
  * Audiobook Viewer
  * 
@@ -85,9 +89,16 @@ import { getFiniteMediaDuration } from "./localMediaSources";
 import { KaraokeText } from "../media/KaraokeText";
 import { findActiveWordIndex, type WordTiming } from "../../utils/wordTimings";
 import { ResponsiveDialogSheet } from "../adaptive/ResponsiveDialogSheet";
-import { getEpisodeChapters, getEpisodeAdIntervals } from "../../api/podcastAd";
-import type { PodcastChapter, PodcastAdInterval } from "../../types/podcastAd";
+import {
+  getEpisodeChapters,
+  getEpisodeAdIntervals,
+  getPodcastAdSettings,
+  detectEpisodeAds,
+  filterAdIntervalsBySettings,
+} from "../../api/podcastAd";
+import type { PodcastChapter, PodcastAdInterval, PodcastAdSettings } from "../../types/podcastAd";
 import { PodcastChapterSheet } from "../podcast/PodcastChapterSheet";
+import { PodcastTranscriptViewer } from "../podcast/PodcastTranscriptViewer";
 import { AdIntervalEditor } from "../podcast/AdIntervalEditor";
 import { AdSkipToast } from "../podcast/AdSkipToast";
 import { usePaletteActionListener } from "../../commandPalette/paletteActionEvents";
@@ -340,6 +351,18 @@ function AudiobookViewerSurface({
   const controllerBacked = controllerBackedProp ?? GLOBAL_AUDIO_PLAYBACK_ENABLED;
   const profileKey = useAccountStore((state) => (state.user?.id ? `account:${state.user.id}` : "local"));
   const internalAudioRef = useRef<HTMLAudioElement>(null);
+  const reportSessionPlayback = useSessionPlayback(true);
+  useActiveLearningSpan(
+    {
+      modality: episodeId ? "podcast" : "audiobook",
+      surface: episodeId ? "podcast_player" : "audiobook_player",
+      entityKind: "document",
+      entityId: document.id,
+      documentId: document.id,
+      allowBackground: true,
+    },
+    Boolean(document?.id),
+  );
   const audioRef = externalAudioRef ?? internalAudioRef;
   const transcriptRef = useRef<HTMLDivElement>(null);
   const { success: showSuccess, info: showInfo, error: showError } = useToast();
@@ -463,6 +486,11 @@ function AudiobookViewerSurface({
   const isPodcast = !!episodeId;
   const [podcastChapters, setPodcastChapters] = useState<PodcastChapter[]>([]);
   const [adIntervals, setAdIntervals] = useState<PodcastAdInterval[]>([]);
+  const [podcastAdSettings, setPodcastAdSettings] = useState<PodcastAdSettings | null>(null);
+  const activePodcastPolicyIntervals = useMemo(
+    () => filterAdIntervalsBySettings(adIntervals, podcastAdSettings),
+    [adIntervals, podcastAdSettings]
+  );
   const [showAdEditor, setShowAdEditor] = useState(false);
   const [adSkipToastInfo, setAdSkipToastInfo] = useState<{
     intervalId: string;
@@ -472,45 +500,77 @@ function AudiobookViewerSurface({
     toSec: number;
   } | null>(null);
 
-  // Load podcast chapters and ad intervals from backend repository via Tauri IPC
+  // Load podcast chapters, ad intervals, and settings; trigger detection if missing
   useEffect(() => {
     if (isPodcast && episodeId) {
       let isMounted = true;
-      getEpisodeChapters(episodeId)
-        .then((chaps) => {
-          if (!isMounted) return;
-          if (Array.isArray(chaps)) {
-            setPodcastChapters(chaps);
-            if (chaps.length > 0) {
-              setChapters(
-                chaps.map((c) => ({
-                  id: c.chapterIndex + 1,
-                  title: c.title,
-                  startTime: c.startMs / 1000,
-                  endTime: c.endMs / 1000,
-                  duration: Math.max(0, (c.endMs - c.startMs) / 1000),
-                }))
-              );
-            }
+      const loadChaptersAndAds = async (triggerDetectionIfEmpty: boolean) => {
+        const [chaps, intervals, adSettings] = await Promise.all([
+          getEpisodeChapters(episodeId).catch((err) => {
+            console.warn("[AudiobookViewer] Failed to load episode chapters:", err);
+            return [] as PodcastChapter[];
+          }),
+          getEpisodeAdIntervals(episodeId).catch((err) => {
+            console.warn("[AudiobookViewer] Failed to load ad intervals:", err);
+            return [] as PodcastAdInterval[];
+          }),
+          getPodcastAdSettings().catch(() => null),
+        ]);
+        if (!isMounted) return;
+        if (adSettings) setPodcastAdSettings(adSettings);
+        if (Array.isArray(chaps)) {
+          setPodcastChapters(chaps);
+          if (chaps.length > 0) {
+            setChapters(
+              chaps.map((c) => ({
+                id: c.chapterIndex + 1,
+                title: c.title,
+                startTime: c.startMs / 1000,
+                endTime: c.endMs / 1000,
+                duration: Math.max(0, (c.endMs - c.startMs) / 1000),
+              }))
+            );
           }
-        })
-        .catch((err) => {
-          console.warn("[AudiobookViewer] Failed to load episode chapters:", err);
-        });
+        }
+        if (Array.isArray(intervals)) {
+          setAdIntervals(intervals);
+          if (
+            triggerDetectionIfEmpty &&
+            intervals.length === 0 &&
+            (adSettings?.autoDetectAds ?? true)
+          ) {
+            void detectEpisodeAds(episodeId).catch(() => undefined);
+          }
+        }
+      };
 
-      getEpisodeAdIntervals(episodeId)
-        .then((intervals) => {
-          if (!isMounted) return;
-          if (Array.isArray(intervals)) {
-            setAdIntervals(intervals);
+      void loadChaptersAndAds(true);
+
+      let unlistenAdComplete: (() => void) | undefined;
+      let unlistenTxComplete: (() => void) | undefined;
+      if (isTauri()) {
+        void listen<{ episodeId?: string }>("podcast://ad-detection-complete", (event) => {
+          if (event.payload?.episodeId === episodeId && isMounted) {
+            void loadChaptersAndAds(false);
           }
-        })
-        .catch((err) => {
-          console.warn("[AudiobookViewer] Failed to load ad intervals:", err);
+        }).then((fn) => {
+          if (isMounted) unlistenAdComplete = fn;
+          else fn();
         });
+        void listen<{ episodeId?: string }>("podcast://transcription-complete", (event) => {
+          if (event.payload?.episodeId === episodeId && isMounted) {
+            void loadChaptersAndAds(false);
+          }
+        }).then((fn) => {
+          if (isMounted) unlistenTxComplete = fn;
+          else fn();
+        });
+      }
 
       return () => {
         isMounted = false;
+        unlistenAdComplete?.();
+        unlistenTxComplete?.();
       };
     }
   }, [isPodcast, episodeId]);
@@ -1157,25 +1217,20 @@ function AudiobookViewerSurface({
       startSec: segment.segment[0],
       endSec: segment.segment[1],
     }));
-    const podcastIntervals = adIntervals.map(ad => ({
-      id: ad.id,
-      category: ad.category,
-      startSec: ad.startMs / 1000,
-      endSec: ad.endMs / 1000,
-    }));
-    const combined = [...sponsorIntervals, ...podcastIntervals];
+    const combined = [...sponsorIntervals, ...activePodcastPolicyIntervals];
     void runAudioAction(owner => { owner.setPolicyIntervals?.(combined); });
-  }, [controllerBacked, isOwnerSource, sponsorBlockSegments, adIntervals]);
+  }, [controllerBacked, isOwnerSource, sponsorBlockSegments, activePodcastPolicyIntervals]);
 
   useEffect(() => {
     if (!controllerBacked || !ownerPolicySkip) return;
+    if (podcastAdSettings?.showSkipNotifications === false) return;
     setAdSkipToastInfo({
       intervalId: ownerPolicySkip.id,
       category: ownerPolicySkip.category,
       fromSec: ownerPolicySkip.fromSec,
       toSec: ownerPolicySkip.toSec,
     });
-  }, [controllerBacked, ownerPolicySkip]);
+  }, [controllerBacked, ownerPolicySkip, podcastAdSettings?.showSkipNotifications]);
 
   const handleUndoAdSkip = (intervalId: string, fromSec: number) => {
     if (controllerBacked) {
@@ -1184,10 +1239,51 @@ function AudiobookViewerSurface({
         owner.seekTo?.(fromSec);
       });
     } else if (audioRef.current) {
+      temporarilyDisabledSegmentsRef.current.add(intervalId);
       audioRef.current.currentTime = fromSec;
+      setCurrentTime(fromSec);
+      currentTimeRef.current = fromSec;
     }
     setAdSkipToastInfo(null);
   };
+
+  const skipPodcastAdAtTime = useCallback(
+    (audio: HTMLAudioElement, time: number, lookaheadSec: number): boolean => {
+      if (activePodcastPolicyIntervals.length === 0) return false;
+      for (const interval of activePodcastPolicyIntervals) {
+        if (
+          time + lookaheadSec >= interval.startSec &&
+          time < interval.endSec &&
+          !skippedSegmentsRef.current.has(interval.id) &&
+          !temporarilyDisabledSegmentsRef.current.has(interval.id)
+        ) {
+          skippedSegmentsRef.current.add(interval.id);
+          const target = Math.max(0, interval.endSec + 0.05);
+          audio.currentTime = target;
+          setCurrentTime(target);
+          currentTimeRef.current = target;
+          if (podcastAdSettings?.showSkipNotifications !== false) {
+            setAdSkipToastInfo({
+              intervalId: interval.id,
+              category: interval.category,
+              fromSec: interval.startSec,
+              toSec: interval.endSec,
+            });
+          }
+          return true;
+        }
+      }
+      return false;
+    },
+    [activePodcastPolicyIntervals, podcastAdSettings?.showSkipNotifications]
+  );
+
+  // In legacy (!controllerBacked) mode, immediately skip if playhead is already inside an ad
+  // when intervals arrive or update (e.g. pre-roll at 0:00).
+  useEffect(() => {
+    if (controllerBacked || !audioRef.current || audioRef.current.readyState < 1) return;
+    skipPodcastAdAtTime(audioRef.current, audioRef.current.currentTime, 0.120);
+  }, [controllerBacked, skipPodcastAdAtTime]);
   /** Sections kept live ahead of the playhead (working set, task 5.6). */
 const WORKING_SET_AHEAD = 2;
 
@@ -1908,6 +2004,10 @@ const editionSectionIdsRef = useRef<string[]>([]);
       }
     }
 
+    if (!controllerBacked && audioRef.current && skipPodcastAdAtTime(audioRef.current, time, 0.120)) {
+      return;
+    }
+
     if (allSegments.length > 0) {
       const checkTime = sponsorBlockCuts.length > 0
         ? mapCutTimeToOriginalTime(time, sponsorBlockCuts)
@@ -1943,6 +2043,7 @@ const editionSectionIdsRef = useRef<string[]>([]);
     audioRef,
     controllerBacked,
     showTranscript,
+    skipPodcastAdAtTime,
     sponsorBlock.canSkip,
     sponsorBlockCuts,
     sponsorBlockSegments,
@@ -2262,6 +2363,7 @@ const editionSectionIdsRef = useRef<string[]>([]);
         elapsedMs: Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : undefined,
       });
       attemptPendingSeek();
+      skipPodcastAdAtTime(audio, audio.currentTime, 0);
 
       if (
         (autoPlayOnOpen && appliedInitialSeekRef.current === `${document.id}:${initialSeekTime}`) ||
@@ -2487,6 +2589,15 @@ const editionSectionIdsRef = useRef<string[]>([]);
     })();
   };
   
+  const reportLegacyPlayback = (playing: boolean, finished = false) => {
+    const element = audioRef.current;
+    if (!element) return;
+    reportSessionPlayback(playing, async () => {
+      element.pause();
+      await persistPosition(element.currentTime);
+    }, episodeId ? [episodeId, document.id] : document.id, () => ({ seconds: element.currentTime, rate: element.playbackRate }), finished);
+  };
+
   const handlePause = () => {
     setIsPlaying(false);
     flushListeningTime();
@@ -2668,6 +2779,11 @@ const editionSectionIdsRef = useRef<string[]>([]);
   }, [document.filePath, episodeId, hasTriedFallback, preparedPlaybackPath, remoteAudioUrl, showError, showInfo, t]);
 
   // Playback controls
+  const playbackSource = fallbackSrc || podcastLocalSrc || remoteAudioUrl || preparedPlaybackSrc ||
+    (!isTauri() && isDirectAudioDocument(document) ? fileContent : undefined) ||
+    (multiPartInfo ? partSources[currentPartIndex] : undefined);
+
+  const sessionAudioTabId = useSessionAudioTabId();
   const togglePlay = async () => {
     if (controllerBacked) {
       if (!viewerSourceKey) {
@@ -2687,6 +2803,7 @@ const editionSectionIdsRef = useRef<string[]>([]);
         return;
       }
       setControllerAttemptedSourceSig(viewerSourceSignature);
+    const claimSessionAudio = captureSessionAudio(sessionAudioTabId);
       await runAudioAction(async (owner) => {
         if (sameAudioSourceKey(owner.getSnapshot()?.sourceKey, viewerSourceKey)) {
           await owner.toggle();
@@ -2710,6 +2827,7 @@ const editionSectionIdsRef = useRef<string[]>([]);
             }
           }
         }
+        claimSessionAudio(owner, viewerSourceKey);
       });
       return;
     }
@@ -2730,15 +2848,7 @@ const editionSectionIdsRef = useRef<string[]>([]);
           currentTimeRef.current = 0;
         }
 
-        const hasAudioSource = Boolean(
-          fallbackSrc ||
-          podcastLocalSrc ||
-          preparedPlaybackSrc ||
-          remoteAudioUrl ||
-          (multiPartInfo && partSources[currentPartIndex])
-        );
-
-        if (!hasAudioSource) {
+        if (!playbackSource) {
           if (generationJob && generationJob.status === "generating") {
             showInfo(
               "Synthesizing Audio",
@@ -3742,13 +3852,19 @@ const editionSectionIdsRef = useRef<string[]>([]);
             .map((s) => s.trim())
             .filter(Boolean)
             .map((text, i) => ({ start: 0, end: 0, text, wordTimings: undefined as never })))
-        .map((seg, i) => ({
-          id: `pod-seg-${i}`,
-          text: seg.text,
-          startTime: seg.start || 0,
-          endTime: seg.end || 0,
-          wordTimings: seg.wordTimings,
-        }))
+        .map((seg, i) => {
+          const start = Number.isFinite(seg.start) ? seg.start : 0;
+          const end = Number.isFinite(seg.end) ? seg.end : 0;
+          return {
+            id: `pod-seg-${i}`,
+            text: seg.text,
+            start,
+            end,
+            startTime: start,
+            endTime: end,
+            wordTimings: seg.wordTimings,
+          };
+        })
     : [];
   const hasPodcastTranscript = isPodcast && (podcastDisplaySegments.length > 0);
   const languageTranscriptSegments = useMemo(() => {
@@ -4125,16 +4241,22 @@ const editionSectionIdsRef = useRef<string[]>([]);
       {!controllerBacked && (
         <audio
           ref={audioRef}
-          src={fallbackSrc || podcastLocalSrc || remoteAudioUrl || preparedPlaybackSrc || (!isTauri() && isDirectAudioDocument(document) ? fileContent : undefined) || (multiPartInfo ? partSources[currentPartIndex] || null : null) || undefined}
+          src={playbackSource || undefined}
           onTimeUpdate={handleTimeUpdate}
           onLoadedMetadata={handleLoadedMetadata}
           onDurationChange={handleDurationChange}
           onCanPlay={handleCanPlay}
           onProgress={handleProgress}
           onStalled={handleStalled}
-          onEnded={handleEnded}
+          onEnded={() => {
+            reportLegacyPlayback(false, !multiPartInfo || currentPartIndex >= multiPartInfo.partFiles.length - 1);
+            handleEnded();
+          }}
           onPlay={() => setIsPlaying(true)}
-          onPause={handlePause}
+          onPlaying={() => reportLegacyPlayback(true)}
+          onWaiting={() => reportLegacyPlayback(false)}
+          onSeeking={() => reportLegacyPlayback(false)}
+          onPause={() => { reportLegacyPlayback(false); handlePause(); }}
           onError={handleAudioError}
         />
       )}
@@ -4836,6 +4958,21 @@ const editionSectionIdsRef = useRef<string[]>([]);
                   )}
 
                   {/* Transcript segments */}
+                  {isPodcast && hasPodcastTranscript && episodeId ? (
+                    <PodcastTranscriptViewer
+                      episodeId={episodeId}
+                      documentId={document.id}
+                      segments={podcastDisplaySegments}
+                      adIntervals={adIntervals}
+                      currentTime={currentTime}
+                      onSeek={(timeSec) => {
+                        const targetTime = sponsorBlockCuts.length > 0
+                          ? mapOriginalTimeToCutTime(timeSec, sponsorBlockCuts)
+                          : timeSec;
+                        seek(targetTime);
+                      }}
+                    />
+                  ) : (
                   <div className="space-y-2">
                     {(hasPodcastTranscript ? podcastDisplaySegments : (transcript?.segments || documentTranscriptSegments)).map((segment, idx) => {
                       const id = (segment as any).id || `seg-${idx}`;
@@ -4884,6 +5021,7 @@ const editionSectionIdsRef = useRef<string[]>([]);
                       );
                     })}
                   </div>
+                  )}
 
                   {hasPartialAudiobookTranscript && (
                     <div

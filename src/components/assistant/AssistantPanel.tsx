@@ -1,7 +1,20 @@
+import { AntigravityChatDialog } from "./AntigravityChatDialog";
+import { supportsAntigravityChat, useAntigravityChatEnabled } from "../../lib/ai/antigravityChat";
+import { SUBSCRIPTION_NAMES } from "../../lib/ai/subscriptionProviders";
 import { libraryGenerationFailureMessage, libraryGenerationFailureContext } from "../../lib/ai/libraryGenerationFailure";
 import { PinnedCloudProvider } from "../../lib/ai/providers/cloudProvider";
 import { allowsChatCardCreation } from "../../lib/ai/assistant/toolCallParser";
 import { scopedBodyTokenBudget } from "../../utils/scopedContextBudget";
+import {
+  attachPodcastEpisodeView,
+  beginPodcastEpisodeAttempt,
+  finishPodcastEpisodeAttempt,
+  getPodcastEpisodeAttempt,
+  invalidatePodcastEpisodeAttempt,
+  isCurrentPodcastEpisodeAttempt,
+  isPodcastEpisodeConversationId,
+  isPodcastEpisodeOriginViewAttached,
+} from "../../lib/ai/assistant/podcastConversation";
 import { resolveScopedSectionContext } from "../../features/documentQa/sectionContextRequest";
 import { resolveAssistantSource, type FrozenAssistantSource } from "../../lib/ai/assistant/sourceEnvelope";
 import { ContextActionStrip, ContextActionMenu, QuizControls, contextActionsMatch, useTargetLabel, ACTION_CONTROL_CLASS } from "./ContextActions";
@@ -15,6 +28,13 @@ import { useComposerDictation } from "../../hooks/useComposerDictation";
 import { ComposerDictationButton } from "./ComposerDictationControl";
 import { ASSISTANT_SLASH_COMMANDS } from "./assistantSlashCommands";
 import { MobileComposerMenu } from "./mobile/MobileComposerMenu";
+import { MobileChatHistory } from "./mobile/MobileChatHistory";
+import {
+  deleteMobileChatFromHistory,
+  readMobileChatHistory,
+  saveMobileChatToHistory,
+  type MobileChatHistoryEntry,
+} from "./mobile/chatHistory";
 import { AgentSourcePicker } from "./AgentSourcePicker";
 import { useAssistantModelMenuBounds } from "./useAssistantModelMenuBounds";
 import { AssistantModelPicker, type AssistantProviderOption, type AssistantProviderStatus } from "./AssistantModelPicker";
@@ -38,13 +58,16 @@ import {
   ChatCircle,
   Check,
   CircleNotch,
+  ClockCounterClockwise,
   Code,
   Copy,
   Gear,
   GraduationCap,
   Images,
+  NotePencil,
   PaperPlaneTilt,
   Plus,
+  Square,
   ShareNetwork,
   SidebarSimple,
   Sparkle,
@@ -67,6 +90,7 @@ import { callAppMCPTool, getAppMCPTools, type MCPTool } from "../../api/mcp";
 import { AssistantResponseContent } from "../common/AssistantResponseContent";
 import { getAssistantAnswer, parseAssistantThinking } from "../../utils/assistantThinking";
 import { useDocumentStore, useSettingsStore, useLLMProvidersStore, useReviewStore, useTabsStore } from "../../stores";
+import { useAccountStore } from "../../stores/accountStore";
 import { useStudyDeckStore } from "../../stores/studyDeckStore";
 import { ReviewTab, SettingsTab } from "../tabs/TabRegistry";
 import { ShareMessageDialog } from "./ShareMessageDialog";
@@ -76,7 +100,10 @@ import { useContextMenu, ContextMenu, ContextMenuItem, ContextMenuItemType } fro
 import { useToast } from "../common/Toast";
 import { createExtract, patchDocumentExtractCount } from "../../api/extracts";
 import { requestDestinationAction } from "../../commandPalette/destinationActions";
-import { SELECTION_PRECEDENCE_INSTRUCTION, type ResolvedAssistantContext } from "../../utils/assistantContext";
+import { SELECTION_PRECEDENCE_INSTRUCTION, type ResolveAssistantPromptOptions, type ResolvedAssistantContext } from "../../utils/assistantContext";
+import { parsePdfPageRequest, pdfSourceTokenBudget, type PdfPageSource } from "../../utils/pdfAssistantEvidence";
+import type { Citation } from "../../lib/ai/assistant/conversations/types";
+import { PdfAssistantCitations } from "./PdfAssistantCitations";
 import {
   createSelectionAskSnapshot,
   shouldReseedSelectionSnapshot,
@@ -101,9 +128,16 @@ import {
   type AssistantProviderId,
 } from "../../utils/assistantProvider";
 import { runAssistantAppleFmChat } from "../../lib/ai/assistant/assistantAppleFmChat";
+import {
+  loadNativeAssistantPanelSnapshot,
+  needsAssistantPanelSnapshotHydration,
+  readAssistantPanelSnapshot,
+  releaseRedundantAssistantPanelSnapshot,
+  writeAssistantPanelSnapshot,
+} from "../../lib/ai/assistant/panelConversationStorage";
 import { appleFmAvailability } from "../../lib/ai/apple/foundation";
 import { getAppleIntelligenceSnapshot, isAppleOsPlatform } from "../../lib/ai/apple/capabilities";
-import { providerRequiresApiKey, type ConfiguredLLMProvider } from "../../utils/llmProviderUtils";
+import { isSubscriptionProvider, providerRequiresApiKey, type ConfiguredLLMProvider } from "../../utils/llmProviderUtils";
 import { invokeCommand, isTauri } from "../../lib/tauri";
 import { useDocumentSections } from "../../hooks/useDocumentSections";
 import { SectionMentionPopup } from "../common/SectionMentionPopup";
@@ -130,7 +164,9 @@ import { extractDocumentText, getDocument } from "../../api/documents";
 import { createDocumentQaRequestContent, loadDocumentQaText } from "../../features/documentQa/sectionContextRequest";
 import { ChatFlashcardCollection } from "./ChatFlashcardCollection";
 import {
+  buildConfirmationMessage,
   buildFlashcardToolInstruction,
+  countSavedBatchCardTypes,
   withCardCandidateIdentities,
   mergeBatchCandidateResult,
   safeCardCreationError,
@@ -141,6 +177,7 @@ import {
   summarizeBatchCardResults,
   toolCallsToFlashcardArtifacts,
   type ChatFlashcardArtifact,
+  type ToolExecutionResult,
 } from "../../features/assistant/chatFlashcardArtifacts";
 import {
   buildTwentyRulesSystemPrompt,
@@ -226,7 +263,8 @@ export interface AssistantContext {
   /** Authoritative viewer-supplied sections (for example timed audiobook chapters). */
   sections?: SectionNode[];
   snapshotForSubmit?: () => AssistantContext;
-  resolveForPrompt?: (prompt: string) => Promise<ResolvedAssistantContext>;
+  resolveForPrompt?: (prompt: string, options?: ResolveAssistantPromptOptions) => Promise<ResolvedAssistantContext>;
+  getPdfPageSource?: () => PdfPageSource | undefined;
 }
 
 export interface AttachedImage {
@@ -293,6 +331,7 @@ interface Message {
   images?: AttachedImage[];
   toolCalls?: ToolCall[];
   sourceContext?: SectionSourceReference;
+  pdfPageCitations?: Citation[];
   diagnostics?: StructuredTurnDiagnostics;
   sourceCoverage?: "full" | "window" | "chunks" | "hierarchical-full" | "none";
   /**
@@ -300,6 +339,12 @@ interface Message {
    * component; never parsed as legacy tool calls or dispatched to MCP writes.
    */
   agentRun?: LearningAgentRunView;
+  podcastTurn?: {
+    attemptId: string;
+    status: "pending" | "interrupted" | "failed" | "stopped" | "complete";
+    error?: string;
+  };
+  podcastResponseAttemptId?: string;
 }
 
 interface ToolCall {
@@ -313,6 +358,7 @@ export type AssistantPosition = "left" | "right";
 
 interface AssistantPanelProps {
   context?: AssistantContext;
+  onClearSelection?: () => void;
   onToolCall?: (tool: string, params: Record<string, unknown>) => Promise<unknown>;
   className?: string;
   onInputHoverChange?: (isHovered: boolean) => void;
@@ -331,7 +377,7 @@ interface AssistantPanelProps {
 
 const ASSISTANT_POSITION_KEY = "assistant-panel-position";
 const ASSISTANT_WIDTH_KEY = "assistant-panel-width";
-const ASSISTANT_CONVERSATIONS_KEY = "assistant-panel-conversations-v1";
+const PODCAST_CONVERSATION_CHANGED_EVENT = "plethora:podcast-conversation-changed";
 
 /**
  * Split-pane layout constants, shared with the reader hosts so the assistant
@@ -341,10 +387,18 @@ export const ASSISTANT_MIN_WIDTH = 300;
 export const ASSISTANT_MAX_WIDTH = 800;
 export const READER_MIN_WIDTH = 320;
 const MAX_STORED_MESSAGES = 200;
+const ASSISTANT_DRAFT_SAVE_MS = 500;
 const MAX_ATTACHED_IMAGES = 4;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB raw file limit
 const CARD_CREATION_TOOL_NAMES = new Set(["create_qa_card", "create_cloze_card", "batch_create_cards"]);
 const ATTACHABLE_TOOL_NAMES = new Set([...CARD_CREATION_TOOL_NAMES, "create_extract"]);
+const CHAT_STATUS_KEYS = {
+  preparing: "assistant.chatStatus.preparing",
+  sources: "assistant.chatStatus.sources",
+  model: "assistant.chatStatus.model",
+  tools: "assistant.chatStatus.tools",
+  validation: "assistant.chatStatus.validation",
+} as const;
 
 const getDocumentDeckName = (title?: string): string | undefined => {
   const trimmed = title?.trim();
@@ -359,6 +413,8 @@ interface StoredConversation {
   updatedAt: number;
   /** Optional versioned agent draft (no controllers/transcripts). */
   agentDraft?: AgentDraftArtifact;
+  /** Optional mobile history id when resuming an archived mobile chat. */
+  chatId?: string;
 }
 
 type StoredConversationMap = Record<string, StoredConversation>;
@@ -385,9 +441,21 @@ const getConversationKey = (ctx?: AssistantContext): string => {
   return "general";
 };
 
-const readStoredConversations = (): StoredConversationMap => {
+/**
+ * Video documents transiently switch between `document:<id>` (before video
+ * metadata/transcript loads) and `video:<id>` (once videoContext arrives).
+ * Checking the sibling key prevents losing chat history across restarts.
+ */
+const getSiblingDocumentVideoKey = (ctx: AssistantContext | undefined, primaryKey: string): string | undefined => {
+  const docId = ctx?.documentId;
+  if (!docId) return undefined;
+  if (primaryKey === `video:${docId}`) return `document:${docId}`;
+  if (primaryKey === `document:${docId}`) return `video:${docId}`;
+  return undefined;
+};
+
+const parseStoredConversations = (raw: string | null | undefined): StoredConversationMap => {
   try {
-    const raw = localStorage.getItem(ASSISTANT_CONVERSATIONS_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
@@ -409,6 +477,9 @@ const readStoredConversations = (): StoredConversationMap => {
         input: typeof candidate.input === "string" ? candidate.input : "",
         updatedAt: typeof candidate.updatedAt === "number" ? candidate.updatedAt : Date.now(),
         agentDraft: decodeAgentDraftArtifact(candidate.agentDraft) ?? undefined,
+        ...(typeof candidate.chatId === "string" && candidate.chatId.trim()
+          ? { chatId: candidate.chatId.trim() }
+          : {}),
       };
     });
     return normalized;
@@ -418,8 +489,67 @@ const readStoredConversations = (): StoredConversationMap => {
   }
 };
 
-const writeStoredConversations = (conversations: StoredConversationMap) => {
+const readStoredConversations = (): StoredConversationMap => {
   try {
+    return parseStoredConversations(readAssistantPanelSnapshot());
+  } catch (error) {
+    console.warn("Failed to read stored assistant conversations:", error);
+    return {};
+  }
+};
+
+let sqliteWriteInFlight = false;
+let sqlitePendingPayload: string | null = null;
+let sqliteHydrationPromise: Promise<StoredConversationMap | null> | null = null;
+const localConversationRevisions = new Map<string, number>();
+let sqliteHydrationRevisionsAtStart = new Map<string, number>();
+
+const conversationRevision = (key: string) => localConversationRevisions.get(key) ?? 0;
+
+const snapshotConversationRevisions = () => new Map(localConversationRevisions);
+
+const flushAssistantConversationsToSqlite = (payload: string) => {
+  if (!isTauri()) return;
+  sqlitePendingPayload = payload;
+  if (sqliteWriteInFlight) return;
+  sqliteWriteInFlight = true;
+  void (async () => {
+    try {
+      while (sqlitePendingPayload !== null) {
+        const nextPayload = sqlitePendingPayload;
+        sqlitePendingPayload = null;
+        await invokeCommand("assistant_panel_conversations_set", { payload: nextPayload });
+        releaseRedundantAssistantPanelSnapshot(nextPayload);
+      }
+    } catch (error) {
+      console.warn("Failed to persist assistant conversations to SQLite:", error);
+    } finally {
+      sqliteWriteInFlight = false;
+    }
+  })();
+};
+
+const loadAssistantConversationsFromSqliteOnce = (): Promise<StoredConversationMap | null> => {
+  if (!isTauri()) return Promise.resolve(null);
+  if (!sqliteHydrationPromise) {
+    sqliteHydrationRevisionsAtStart = snapshotConversationRevisions();
+    sqliteHydrationPromise = (async () => {
+      try {
+        const raw = await loadNativeAssistantPanelSnapshot();
+        if (!raw) return null;
+        return parseStoredConversations(raw);
+      } catch (error) {
+        console.warn("Failed to load assistant conversations from SQLite:", error);
+        return null;
+      }
+    })();
+  }
+  return sqliteHydrationPromise;
+};
+
+const writeStoredConversations = (conversations: StoredConversationMap, options?: { skipSqlite?: boolean }) => {
+  try {
+    const previous = readStoredConversations();
     // Persist review drafts, not whole source passages: the agent artifact
     // already keeps source references/statuses, and a restored run re-reads
     // its cited records before anything can be saved.
@@ -447,11 +577,74 @@ const writeStoredConversations = (conversations: StoredConversationMap) => {
         ),
       };
     }
-    localStorage.setItem(ASSISTANT_CONVERSATIONS_KEY, JSON.stringify(sanitized));
+    const serialized = JSON.stringify(sanitized);
+    writeAssistantPanelSnapshot(serialized);
+    const keys = new Set([...Object.keys(previous), ...Object.keys(sanitized)]);
+    for (const key of keys) {
+      if (JSON.stringify(previous[key]) !== JSON.stringify(sanitized[key])) {
+        localConversationRevisions.set(key, conversationRevision(key) + 1);
+      }
+    }
+    if (!options?.skipSqlite) {
+      flushAssistantConversationsToSqlite(serialized);
+    }
   } catch (error) {
     console.warn("Failed to persist assistant conversation:", error);
   }
 };
+
+const updateStoredPodcastConversation = (
+  conversationId: string,
+  update: (conversation: StoredConversation) => StoredConversation,
+): StoredConversation => {
+  const conversations = readStoredConversations();
+  const current = conversations[conversationId] ?? {
+    messages: [],
+    scope: "chat" as AssistantScope,
+    input: "",
+    updatedAt: Date.now(),
+  };
+  const next = { ...update(current), updatedAt: Date.now() };
+  conversations[conversationId] = next;
+  writeStoredConversations(conversations);
+  return next;
+};
+
+const notifyPodcastConversationChanged = (conversationId: string) => {
+  window.dispatchEvent(new CustomEvent(PODCAST_CONVERSATION_CHANGED_EVENT, { detail: { conversationId } }));
+};
+
+const updateStoredPodcastTurnStatus = (
+  conversationId: string,
+  userMessageId: string,
+  attemptId: string,
+  status: NonNullable<Message["podcastTurn"]>["status"],
+  error?: string,
+) => updateStoredPodcastConversation(conversationId, (conversation) => ({
+  ...conversation,
+  messages: conversation.messages.map((message) =>
+    message.id === userMessageId && message.podcastTurn?.attemptId === attemptId
+      ? { ...message, podcastTurn: { attemptId, status, ...(error ? { error } : {}) } }
+      : message,
+  ),
+}));
+
+const completeStoredPodcastTurn = (
+  conversationId: string,
+  userMessageId: string,
+  attemptId: string,
+  assistantMessage: Message,
+): Message[] => updateStoredPodcastConversation(conversationId, (conversation) => {
+  const messages = conversation.messages.map((message) =>
+    message.id === userMessageId && message.podcastTurn?.attemptId === attemptId
+      ? { ...message, podcastTurn: { attemptId, status: "complete" as const } }
+      : message,
+  );
+  if (!messages.some((message) => message.podcastResponseAttemptId === attemptId)) {
+    messages.push({ ...assistantMessage, podcastResponseAttemptId: attemptId });
+  }
+  return { ...conversation, messages };
+}).messages;
 
 const getUserInputHistory = (messages: Message[]): string[] => {
   const seen = new Set<string>();
@@ -485,6 +678,7 @@ const isCaretOnLastLine = (textarea: HTMLTextAreaElement) => {
 
 export function AssistantPanel({
   context,
+  onClearSelection,
   onToolCall: _onToolCall,
   className = "",
   onInputHoverChange,
@@ -500,14 +694,25 @@ export function AssistantPanel({
   mobilePresentation,
 }: AssistantPanelProps) {
   const { t, locale } = useI18n();
+  const ownerProfileId = useAccountStore((state) => state.user?.id ?? "local");
   const labelActionTarget = useTargetLabel();
   const paneId = usePaneId();
   const tabId = useTabId();
   const sessionKey = explicitConversationKey ?? getConversationKey(context);
+  const isPodcastSession = isPodcastEpisodeConversationId(sessionKey);
   const isMobileSession = sessionKey === MOBILE_ASSISTANT_CONVERSATION_KEY;
   const isMobilePresentation = Boolean(mobilePresentation);
   const requestEpochRef = useRef(0);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const podcastAttemptRef = useRef<string | null>(null);
+  const podcastViewIdRef = useRef(`podcast-view-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const [hydratedSessionKey, setHydratedSessionKey] = useState<string | null>(null);
+  const [panelStorageReady, setPanelStorageReady] = useState(() => !needsAssistantPanelSnapshotHydration());
+  useEffect(() => {
+    if (!isPodcastSession) return;
+    return attachPodcastEpisodeView(sessionKey, podcastViewIdRef.current);
+  }, [isPodcastSession, sessionKey]);
+
   useEffect(() => {
     if (!isMobileSession) return;
     const background = () => {
@@ -534,7 +739,13 @@ export function AssistantPanel({
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [pendingReply, setPendingReply] = useState<{ attemptId: string; conversationKey: string; text: string; stage: "preparing" | "sources" | "model" | "tools" | "validation" }>();
   const [flashcardGeneratingMessageId, setFlashcardGeneratingMessageId] = useState<string | null>(null);
+  useEffect(() => () => {
+    // Podcast episode turns are persisted and finish in the background after
+    // the panel detaches. Ordinary chat work belongs to this mounted panel.
+    if (!isPodcastSession) chatAbortRef.current?.abort();
+  }, [isPodcastSession]);
   const toolExecutionContextRef = useRef<CapturedDocumentContext>({});
   const cardRetriesRef = useRef(new Set<string>());
   const assistantContextMenu = useContextMenu("assistant-panel-context-menu");
@@ -548,6 +759,23 @@ export function AssistantPanel({
   );
   const [appleFmAvailable, setAppleFmAvailable] = useState(false);
   const [isInputFocused, setIsInputFocused] = useState(false);
+  useEffect(() => {
+    if (!isPodcastSession) return;
+    const handlePodcastConversationChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ conversationId?: string }>).detail;
+      if (detail?.conversationId !== sessionKey) return;
+      const stored = readStoredConversations()[sessionKey];
+      const active = getPodcastEpisodeAttempt(sessionKey);
+      setMessages(stored?.messages ?? []);
+      if (!isInputFocused && stored) {
+        setInput(stored.input);
+        if (stored.scope) setScope(stored.scope);
+      }
+      setIsLoading(Boolean(active && active.ownerProfileId === ownerProfileId));
+    };
+    window.addEventListener(PODCAST_CONVERSATION_CHANGED_EVENT, handlePodcastConversationChange);
+    return () => window.removeEventListener(PODCAST_CONVERSATION_CHANGED_EVENT, handlePodcastConversationChange);
+  }, [isPodcastSession, isInputFocused, ownerProfileId, sessionKey]);
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const inputContainerRef = useRef<HTMLDivElement>(null);
@@ -577,7 +805,9 @@ export function AssistantPanel({
   const SECTION_REGEX = /#{([^}]+)}/g;
 
   // Use external provider if provided
-  const effectiveProvider = externalSelectedProvider ?? selectedProvider;
+  const defaultSubscription = useLLMProvidersStore(s => s.defaultSubscription);
+  const [providerOverride, setProviderOverride] = useState<{ provider: AssistantProviderId; defaultAtSelection: typeof defaultSubscription }>();
+  const effectiveProvider = (providerOverride && providerOverride.defaultAtSelection === defaultSubscription ? providerOverride.provider : defaultSubscription) ?? externalSelectedProvider ?? selectedProvider;
   const [isInputHovered, setIsInputHovered] = useState(false);
   const contextWindowTokens = useSettingsStore((state) => state.settings.ai.maxTokens);
 
@@ -647,6 +877,11 @@ export function AssistantPanel({
 
   // Model selection UI states and store subscription
   const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
+  const [antigravityOpen, setAntigravityOpen] = useState(false);
+  const antigravityChatEnabled = useAntigravityChatEnabled();
+  const antigravityChatStrict = useSettingsStore(s => s.settings.ai.strictLocalOnly);
+  const offerAntigravityChat = antigravityChatEnabled && !antigravityChatStrict && supportsAntigravityChat();
+
   const [isSourceMenuOpen, setIsSourceMenuOpen] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const desktopModelMenuRef = useRef<HTMLDivElement>(null);
@@ -701,7 +936,8 @@ export function AssistantPanel({
   // readiness explains a mode that is visible but cannot start yet. The reason
   // is already translated by the helper (never a raw readiness key) and comes
   // from an unmet dependency, not from a `limitations` disclosure.
-  const agentUnavailableReason = !agentAvailability.available
+  const subscriptionAgentUnavailable = "Subscription connections support chat and diagrams. Select an API-key or local model to use Learning Agent.";
+  const agentUnavailableReason = isSubscriptionProvider(effectiveProvider) ? subscriptionAgentUnavailable : !agentAvailability.available
     ? LEARNING_AGENT_AVAILABILITY_MESSAGES[
         agentAvailability.reason === "ready" ? "setup-required" : agentAvailability.reason
       ]
@@ -724,6 +960,37 @@ export function AssistantPanel({
   // two, so the first non-empty selection pins a snapshot that follow-ups
   // reuse until cleared or a new selection reseeds it.
   const [pinnedSelection, setPinnedSelection] = useState<SelectionAskSnapshot | null>(null);
+  const [pinnedReply, setPinnedReply] = useState<{ messageId: string; snapshot: SelectionAskSnapshot } | null>(null);
+  const replyQuote = composerMode === "chat" && pinnedReply && messages.some(message => message.id === pinnedReply.messageId)
+    ? pinnedReply.snapshot
+    : null;
+  const composerQuote = replyQuote ?? pinnedSelection;
+
+  useEffect(() => {
+    setPinnedReply(null);
+  }, [sessionKey, explicitConversationId, context?.conversationId, mobilePresentation?.viewIdentity, ownerProfileId]);
+
+  const pinReplySelection = useCallback(() => {
+    if (composerMode !== "chat") return false;
+    const selection = window.getSelection();
+    if (selection?.rangeCount !== 1 || selection.isCollapsed) return false;
+    const { startContainer, endContainer } = selection.getRangeAt(0);
+    const start = startContainer instanceof Element ? startContainer : startContainer.parentElement;
+    const answer = start?.closest("[data-assistant-answer='true']");
+    const messageId = answer?.closest<HTMLElement>("[data-assistant-reply-id]")?.dataset.assistantReplyId;
+    if (!messageId || !answer?.contains(endContainer) || !panelRef.current?.contains(answer)) return false;
+    const snapshot = createSelectionAskSnapshot(selection.toString());
+    if (!snapshot) return false;
+    setPinnedReply(previous => previous?.messageId === messageId && previous.snapshot.excerpt === snapshot.excerpt
+      ? previous
+      : { messageId, snapshot });
+    return true;
+  }, [composerMode]);
+
+  useEffect(() => {
+    document.addEventListener("selectionchange", pinReplySelection);
+    return () => document.removeEventListener("selectionchange", pinReplySelection);
+  }, [pinReplySelection]);
 
   useEffect(() => {
     if (context?.type !== "document") return;
@@ -737,6 +1004,7 @@ export function AssistantPanel({
         : undefined,
     });
     if (!next) return;
+    setPinnedReply(null);
     setPinnedSelection((prev) => (shouldReseedSelectionSnapshot(prev, next) ? next : prev));
   }, [context?.type, context?.selection, context?.documentId, context?.metadata?.title, context?.position?.pageNumber]);
 
@@ -745,6 +1013,7 @@ export function AssistantPanel({
     const onSelectionAsk = (e: Event) => {
       const detail = (e as CustomEvent<SelectionAskEventDetail>).detail;
       if (!detail?.snapshot) return;
+      setPinnedReply(null);
       setPinnedSelection((prev) =>
         shouldReseedSelectionSnapshot(prev, detail.snapshot) ? detail.snapshot : prev,
       );
@@ -760,7 +1029,8 @@ export function AssistantPanel({
 
   const clearPinnedSelection = useCallback(() => {
     setPinnedSelection(null);
-  }, []);
+    onClearSelection?.();
+  }, [onClearSelection]);
 
   // The user's live text selection in the source document is offered as the
   // first `#` mention entry when one exists (spec: "asking about a certain
@@ -815,6 +1085,31 @@ export function AssistantPanel({
       mounted = false;
     };
   }, [context?.documentId, context?.sections?.length, sectionsArmed, mobilePresentation?.visible]);
+
+  // Refresh selected section chips when the section catalog finishes loading
+  // or resolves outline ranges so token counts and action targets don't stay
+  // stuck on an early empty-content outline node.
+  useEffect(() => {
+    if (selectedSectionNodes.length === 0 || assistantSectionFlat.length === 0) return;
+    setSelectedSectionNodes((prev) => {
+      let changed = false;
+      const next = prev.map((node) => {
+        const updated = assistantSectionFlat.find((candidate) => candidate.id === node.id);
+        if (
+          updated &&
+          (updated.content !== node.content ||
+            updated.startChar !== node.startChar ||
+            updated.endChar !== node.endChar ||
+            updated.hasAuthoritativeRange !== node.hasAuthoritativeRange)
+        ) {
+          changed = true;
+          return updated;
+        }
+        return node;
+      });
+      return changed ? next : prev;
+    });
+  }, [assistantSectionFlat, selectedSectionNodes.length]);
 
   const isThreadContext = useMemo(() => {
     if (!context) return false;
@@ -948,14 +1243,51 @@ export function AssistantPanel({
   const lastContextSignatureRef = useRef<string | null>(null);
   const activeConversationKeyRef = useRef<string>("general");
   const historyDraftRef = useRef("");
-  const publishConversationTimerRef = useRef<number | null>(null);
+  const draftSaveTimerRef = useRef<number | null>(null);
+  const pendingDraftSaveRef = useRef<{ key: string; input: string } | null>(null);
+  const lastPersistedTranscriptRef = useRef<{
+    key: string; messages: Message[]; scope: AssistantScope;
+    agentDraft: AgentDraftArtifact | undefined; chatId: string | undefined;
+  } | null>(null);
+  const flushDraftSave = useCallback(() => {
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
+    const draft = pendingDraftSaveRef.current;
+    pendingDraftSaveRef.current = null;
+    if (!draft) return;
+    const conversations = readStoredConversations();
+    const current = conversations[draft.key];
+    // Reuse the latest transcript. A background podcast reply or remote
+    // conversation update may have landed since the user started typing.
+    if (!current || current.input === draft.input) return;
+    conversations[draft.key] = { ...current, input: draft.input, updatedAt: Date.now() };
+    writeStoredConversations(conversations);
+  }, []);
+
+  // Flush the previous conversation before passive hydration reads the new
+  // one; the callback uses the captured key, never the new active key.
+  useLayoutEffect(() => {
+    window.addEventListener("pagehide", flushDraftSave);
+    return () => {
+      window.removeEventListener("pagehide", flushDraftSave);
+      flushDraftSave();
+      lastPersistedTranscriptRef.current = null;
+    };
+  }, [sessionKey, ownerProfileId, flushDraftSave]);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
+  const [activeMobileChatId, setActiveMobileChatId] = useState<string | undefined>(undefined);
+  const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
+  const [mobileHistoryEntries, setMobileHistoryEntries] = useState<MobileChatHistoryEntry[]>([]);
+  const historyTriggerRef = useRef<HTMLButtonElement>(null);
 
   // Transient menus belong to the presentation: close them with the sheet.
   useEffect(() => {
     if (mobilePresentation?.visible) return;
     setIsComposerMenuOpen(false);
     setIsModelDropdownOpen(false);
+    setMobileHistoryOpen(false);
   }, [mobilePresentation?.visible]);
 
   // Dictation status no longer occupies a composer row; errors surface as a
@@ -1108,6 +1440,12 @@ export function AssistantPanel({
     },
     ];
 
+    for (const config of configuredProvidersList) {
+      if (!config.enabled || !isSubscriptionProvider(config.provider)) continue;
+      list.push({ id: config.provider, name: SUBSCRIPTION_NAMES[config.provider], icon: Sparkle,
+        color: "text-primary", gradient: "", breathingDot: "bg-primary" });
+    }
+
     if (assistantUseAppleFoundation && appleFmAvailable) {
       list.push({
         id: APPLE_FM_ASSISTANT_PROVIDER,
@@ -1120,14 +1458,27 @@ export function AssistantPanel({
     }
 
     return list;
-  }, [appleFmAvailable, appleFmProviderLabel, assistantUseAppleFoundation]);
+  }, [appleFmAvailable, appleFmProviderLabel, assistantUseAppleFoundation, configuredProvidersList]);
 
   useEffect(() => {
     onInputHoverChange?.(isInputFocused || isInputHovered);
   }, [isInputFocused, isInputHovered, onInputHoverChange]);
 
   useEffect(() => {
+    if (panelStorageReady) return;
+    let cancelled = false;
+    void loadAssistantConversationsFromSqliteOnce().then(() => {
+      if (!cancelled) setPanelStorageReady(true);
+    });
+    return () => { cancelled = true; };
+  }, [panelStorageReady]);
+
+  useEffect(() => {
+    if (!panelStorageReady) return;
     requestEpochRef.current += 1;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setPendingReply(undefined);
     actionFlightRef.current = null;
     // A conversation switch stops the run: its frozen envelope belongs to the
     // previous conversation and can never append here or trigger fallback.
@@ -1142,10 +1493,31 @@ export function AssistantPanel({
     setAgentScope(undefined);
     setAgentRevokedSourceIds([]);
     activeConversationKeyRef.current = sessionKey;
-    const stored = readStoredConversations()[sessionKey];
+    podcastAttemptRef.current = null;
+    const allStored = readStoredConversations();
+    let stored = allStored[sessionKey];
+    if (!stored || stored.messages.length === 0) {
+      const siblingKey = getSiblingDocumentVideoKey(context, sessionKey);
+      if (siblingKey && allStored[siblingKey]?.messages.length) {
+        stored = allStored[siblingKey];
+      }
+    }
     setHydratedSessionKey(sessionKey);
-    setIsLoading(false);
-    const storedMessages = stored?.messages ?? [];
+    const activePodcastAttempt = isPodcastSession ? getPodcastEpisodeAttempt(sessionKey) : undefined;
+    const hasLivePodcastAttempt = Boolean(activePodcastAttempt && activePodcastAttempt.ownerProfileId === ownerProfileId);
+    setIsLoading(hasLivePodcastAttempt);
+    let storedMessages = stored?.messages ?? [];
+    if (isPodcastSession && !hasLivePodcastAttempt && storedMessages.some((message) => message.podcastTurn?.status === "pending")) {
+      storedMessages = storedMessages.map((message) => message.podcastTurn?.status === "pending"
+        ? { ...message, podcastTurn: { ...message.podcastTurn, status: "interrupted" } }
+        : message);
+      const existing = stored;
+      if (existing) {
+        const conversations = readStoredConversations();
+        conversations[sessionKey] = { ...existing, messages: storedMessages, updatedAt: Date.now() };
+        writeStoredConversations(conversations);
+      }
+    }
     // Restore the optional agent artifact as a STOPPED draft. It is never
     // auto-executed; the proposals component revalidates sources on mount.
     let restoredMessages = storedMessages;
@@ -1205,15 +1577,72 @@ export function AssistantPanel({
     setAgentDraft(stored?.agentDraft);
     setScope(stored?.scope ?? "chat");
     setInput(stored?.input ?? "");
+    setActiveMobileChatId(isMobileSession ? stored?.chatId : undefined);
+    setMobileHistoryOpen(false);
     historyDraftRef.current = stored?.input ?? "";
     setHistoryIndex(null);
     lastContextSignatureRef.current = null;
     clearAttachedImages();
-  }, [sessionKey]);
+  }, [sessionKey, isPodcastSession, ownerProfileId, panelStorageReady]);
 
   useEffect(() => {
-    const key = activeConversationKeyRef.current;
+    if (!panelStorageReady || !isTauri() || isMobileSession) return;
+    let cancelled = false;
+    void loadAssistantConversationsFromSqliteOnce().then((sqliteMap) => {
+      if (cancelled || !sqliteMap) return;
+      const localMap = readStoredConversations();
+      let changed = false;
+      const merged: StoredConversationMap = { ...localMap };
+      for (const [key, sqliteConv] of Object.entries(sqliteMap)) {
+        const localConv = merged[key];
+        const changedSinceHydrationStarted =
+          conversationRevision(key) !== (sqliteHydrationRevisionsAtStart.get(key) ?? 0);
+        if (changedSinceHydrationStarted) continue;
+        if (!localConv || sqliteConv.updatedAt > localConv.updatedAt) {
+          merged[key] = sqliteConv;
+          changed = true;
+        }
+      }
+      if (changed) {
+        writeStoredConversations(merged, { skipSqlite: true });
+      }
+      const activeKey = activeConversationKeyRef.current;
+      const siblingKey = getSiblingDocumentVideoKey(context, activeKey);
+      const restored =
+        merged[activeKey] ??
+        (siblingKey && merged[siblingKey]?.messages.length ? merged[siblingKey] : undefined);
+      const activeChangedSinceHydrationStarted =
+        conversationRevision(activeKey) !== (sqliteHydrationRevisionsAtStart.get(activeKey) ?? 0);
+      if (restored && !activeChangedSinceHydrationStarted) {
+        setMessages((prev) => (prev.length === 0 ? restored.messages : prev));
+        setScope((prev) => (prev === "chat" && restored.scope ? restored.scope : prev));
+        if (!isInputFocused) {
+          setInput((prev) => (prev.length === 0 ? restored.input : prev));
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionKey, isMobileSession, isInputFocused, panelStorageReady]);
+
+  useEffect(() => {
     if (hydratedSessionKey !== sessionKey) return;
+    const key = activeConversationKeyRef.current;
+    const chatId = isMobileSession ? activeMobileChatId : undefined;
+    const last = lastPersistedTranscriptRef.current;
+    if (!isMobileSession && last?.key === key && last.messages === messages &&
+        last.scope === scope && last.agentDraft === agentDraft && last.chatId === chatId) {
+      pendingDraftSaveRef.current = { key, input };
+      if (draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = window.setTimeout(flushDraftSave, ASSISTANT_DRAFT_SAVE_MS);
+      return;
+    }
+
+    // A transcript/action change still saves immediately with the latest draft.
+    if (draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
+    draftSaveTimerRef.current = null;
+    pendingDraftSaveRef.current = null;
     const conversations = readStoredConversations();
     conversations[key] = {
       messages: messages.slice(-MAX_STORED_MESSAGES),
@@ -1221,23 +1650,11 @@ export function AssistantPanel({
       input,
       updatedAt: Date.now(),
       agentDraft,
+      ...(chatId ? { chatId } : {}),
     };
     writeStoredConversations(conversations);
-
-    // Cross-device sync: publish this conversation to the shared Yjs doc so the
-    // same chat appears beside the item on every device in the room. Debounced
-    // (500ms trailing) so a burst of UI updates — typing in the input, a tool
-    // call resolving — collapses to one publish rather than one per keystroke.
-    // Images are stripped by the entity before they hit the wire.
-    if (isTauri() && !isMobileSession) {
-      if (publishConversationTimerRef.current !== null) {
-        window.clearTimeout(publishConversationTimerRef.current);
-      }
-      publishConversationTimerRef.current = window.setTimeout(() => {
-        publishConversationTimerRef.current = null;
-      }, 500);
-    }
-  }, [messages, input, scope, agentDraft, hydratedSessionKey, sessionKey, isMobileSession]);
+    lastPersistedTranscriptRef.current = { key, messages, scope, agentDraft, chatId };
+  }, [messages, input, scope, agentDraft, activeMobileChatId, hydratedSessionKey, sessionKey, isMobileSession, flushDraftSave]);
 
   // When a conversation arrives from another device, reload the active
   // conversation from localStorage (the entity already wrote it there) so the
@@ -1453,33 +1870,82 @@ export function AssistantPanel({
     images?: AttachedImage[];
     conversationHistoryOverride?: Message[];
     sourceContentOverride?: string;
+    replyQuote?: string;
     capturedDocumentContext?: CapturedDocumentContext;
     skipMemoryExtraction?: boolean;
     skipLocalCommands?: boolean;
     originatingMessageId?: string;
     restoreInputOnError?: string;
+    reuseUserMessageId?: string;
   }
 
-  const isCurrentRequest = (token: string) => token === `${activeConversationKeyRef.current}:${requestEpochRef.current}`;
+  const isCurrentPanelEpoch = (token: string) => token === `${activeConversationKeyRef.current}:${requestEpochRef.current}`;
+  const isCurrentRequest = (token: string) => {
+    if (!isCurrentPanelEpoch(token)) return false;
+    if (!isPodcastSession) return true;
+    const attemptId = podcastAttemptRef.current;
+    if (attemptId) return isCurrentPodcastEpisodeAttempt(
+      sessionKey,
+      attemptId,
+      useAccountStore.getState().user?.id ?? "local",
+    );
+    return !getPodcastEpisodeAttempt(sessionKey);
+  };
 
   const appendMessagesIfSameConversation = (
     conversationKeyAtStart: string,
     updater: (prev: Message[]) => Message[],
   ) => {
+    if (isPodcastSession) {
+      if (!isCurrentRequest(conversationKeyAtStart)) return;
+      const stored = readStoredConversations()[sessionKey];
+      const nextMessages = updater(stored?.messages ?? messages)
+        .map((message) => message.scope ? message : { ...message, scope });
+      updateStoredPodcastConversation(sessionKey, (conversation) => ({ ...conversation, messages: nextMessages }));
+      setMessages(nextMessages);
+      return;
+    }
     setMessages((prev) => {
       if (!isCurrentRequest(conversationKeyAtStart)) return prev;
       return updater(prev).map((message) => message.scope ? message : { ...message, scope });
     });
   };
 
-  const requestInFlight = () => isLoading || actionFlightRef.current !== null;
+  const requestInFlight = () =>
+    isLoading ||
+    actionFlightRef.current !== null ||
+    (isPodcastSession && Boolean(getPodcastEpisodeAttempt(sessionKey)));
   const submitAssistantRequest = async (request: AssistantSubmitRequest) => {
     if (requestInFlight()) return;
     const flightId = crypto.randomUUID();
+    const controller = new AbortController();
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = controller;
     actionFlightRef.current = flightId;
     let action = request.action;
 
     const conversationKeyAtStart = `${activeConversationKeyRef.current}:${requestEpochRef.current}`;
+    setPendingReply({ attemptId: flightId, conversationKey: conversationKeyAtStart, text: "", stage: "preparing" });
+    const reusedUserMessage = request.reuseUserMessageId
+      ? messages.find((message) => message.id === request.reuseUserMessageId)
+      : undefined;
+    const messageId = reusedUserMessage?.id ?? `user-${Date.now()}`;
+    const ownsPodcastTurn = isPodcastSession && !request.requestContent.trim().startsWith("/");
+    const podcastAttempt = ownsPodcastTurn
+      ? beginPodcastEpisodeAttempt({
+          conversationId: sessionKey,
+          userMessageId: messageId,
+          ownerProfileId: useAccountStore.getState().user?.id ?? "local",
+          originViewId: podcastViewIdRef.current,
+        })
+      : null;
+    if (ownsPodcastTurn && !podcastAttempt) {
+      actionFlightRef.current = null;
+      setInput(request.requestContent);
+      setIsLoading(Boolean(getPodcastEpisodeAttempt(sessionKey)));
+      return;
+    }
+    if (podcastAttempt) podcastAttemptRef.current = podcastAttempt.id;
     toolExecutionContextRef.current = request.capturedDocumentContext
       ?? captureDocumentContext(context?.documentId, assistantDocumentTitle);
 
@@ -1488,22 +1954,32 @@ export function AssistantPanel({
     }
 
     const turnContext = actionTurnContext(action) ?? (isMobileSession ? context?.snapshotForSubmit?.() ?? context : context);
+    const pdfPageSource = action?.target.kind === "sections" || action?.target.kind === "document"
+      ? context?.getPdfPageSource?.()
+      : undefined;
     const turnProvenance = actionProvenance(action) ?? (isMobileSession ? mergeAssistantProvenance(assistantSourceProvenance(turnContext), messages.map(m => m.provenance)) : undefined);
     const initialProviderSnapshot = useLLMProvidersStore.getState().providers.map(provider => ({ ...provider }));
     const initialModel = initialProviderSnapshot.find((p) => p.provider === effectiveProvider)?.model;
     const hasImages = (request.images?.length ?? 0) > 0;
     const userMessage: Message = {
+      ...(reusedUserMessage ?? {}),
       action,
       scope: action?.scope,
       provenance: turnProvenance,
-      id: `user-${Date.now()}`,
+      id: messageId,
       role: "user",
       content: request.displayContent ?? request.requestContent,
       timestamp: Date.now(),
       images: hasImages ? [...(request.images ?? [])] : undefined,
+      ...(podcastAttempt ? { podcastTurn: { attemptId: podcastAttempt.id, status: "pending" as const } } : {}),
     };
 
-    appendMessagesIfSameConversation(conversationKeyAtStart, (prev) => [...prev, userMessage]);
+    appendMessagesIfSameConversation(conversationKeyAtStart, (prev) => reusedUserMessage
+      ? prev.map((message) => message.id === messageId ? userMessage : message)
+      : [...prev, userMessage]);
+    if (podcastAttempt) {
+      updateStoredPodcastConversation(sessionKey, (conversation) => ({ ...conversation, input: "", scope }));
+    }
     let userInput = request.requestContent;
     setIsLoading(true);
 
@@ -1512,11 +1988,13 @@ export function AssistantPanel({
       const sourceEnvelope = captured.sourceEnvelope ?? (!request.capturedDocumentContext ? turnContext?.sourceEnvelope : undefined)
         ?? await resolveAssistantSource({ documentId: captured.documentId, extractId: !request.capturedDocumentContext ? turnContext?.extractId : undefined,
           contextKey: !request.capturedDocumentContext ? turnContext?.contextKey : undefined });
-      if (!isCurrentRequest(conversationKeyAtStart)) return;
+      if (controller.signal.aborted || !isCurrentRequest(conversationKeyAtStart)) return;
       toolExecutionContextRef.current = Object.freeze({ ...captured, documentId: sourceEnvelope?.documentId,
         sourceEnvelope, acceptanceId: flightId });
       if (action) {
-        action = await resolveActionEnvelope(action, effectiveProvider, useLLMProvidersStore.getState().providers.find(p => p.provider === effectiveProvider));
+        action = await resolveActionEnvelope(action, effectiveProvider, useLLMProvidersStore.getState().providers.find(p => p.provider === effectiveProvider), {
+          pdfPageSource, signal: controller.signal,
+        });
         if (!isCurrentRequest(conversationKeyAtStart)) return;
         userInput = buildActionPrompt(action, locale);
         appendMessagesIfSameConversation(conversationKeyAtStart, prev => prev.map(m => m.id === userMessage.id ? { ...m, action } : m));
@@ -1578,6 +2056,7 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
 
         if (userInput === "/clear") {
           if (isCurrentRequest(conversationKeyAtStart)) {
+            setPinnedReply(null);
             setMessages([]);
           }
           return;
@@ -1614,20 +2093,37 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         conversationHistory: filteredHistory,
         availableTools: getAvailableTools(),
         currentUserImages: userMessage.images,
+        subscriptionDiagramQuestion: !action && !podcastAttempt && !request.sourceContentOverride &&
+          !request.replyQuote && userInput === request.requestContent ? userInput : undefined,
         providerSnapshot: initialProviderSnapshot,
         currentProvider: effectiveProvider,
         currentModel: initialModel,
         sourceContentOverride: action?.target.content ?? request.sourceContentOverride,
+        replyQuote: request.replyQuote,
         action,
         turnProvenance,
+        signal: controller.signal,
+        onProgress: (stage: "sources" | "model" | "tools" | "validation") => {
+          if (controller.signal.aborted || !isCurrentRequest(conversationKeyAtStart) || (podcastAttempt && !isPodcastEpisodeOriginViewAttached(sessionKey, podcastViewIdRef.current))) return;
+          setPendingReply((current) => current?.attemptId === flightId ? { ...current, stage } : current);
+        },
+        onPreview: (text: string) => {
+          if (controller.signal.aborted || !isCurrentRequest(conversationKeyAtStart) || (podcastAttempt && !isPodcastEpisodeOriginViewAttached(sessionKey, podcastViewIdRef.current))) return;
+          setPendingReply((current) => current?.attemptId === flightId ? { ...current, text } : current);
+        },
       };
 
       const isTwentyRules = isTwentyRulesCommand(userInput);
-      const response = await callLLM(userInput, contextData, isTwentyRules, Boolean(action || request.sourceContentOverride));
+      const response = await callLLM(
+        userInput,
+        contextData,
+        isTwentyRules,
+        Boolean(action || request.sourceContentOverride || podcastAttempt),
+      );
       if (request.sourceContentOverride && response.content.startsWith("Error calling LLM:")) {
         throw new Error(response.content.replace(/^Error calling LLM:\s*/, ""));
       }
-      if (!isCurrentRequest(conversationKeyAtStart)) return;
+      if (controller.signal.aborted || !isCurrentRequest(conversationKeyAtStart)) return;
       const parsedResponse = parseAssistantThinking(response.content);
       const { cleanedContent, toolCalls, quiz } = parseSubmittedActionReply(parsedResponse.answer, availableTools, action);
       if (!allowsChatCardCreation(userInput) && action?.actionId !== "flashcards") {
@@ -1657,13 +2153,19 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         timestamp: Date.now(),
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
         sourceContext: response.sourceContext,
+        pdfPageCitations: response.pdfPageCitations,
         diagnostics: response.diagnostics,
         sourceCoverage: response.sourceCoverage,
       };
 
-      appendMessagesIfSameConversation(conversationKeyAtStart, (prev) => [...prev, assistantMessage]);
+      if (podcastAttempt) {
+        setMessages(completeStoredPodcastTurn(sessionKey, userMessage.id, podcastAttempt.id, assistantMessage));
+      } else {
+        appendMessagesIfSameConversation(conversationKeyAtStart, (prev) => [...prev, assistantMessage]);
+      }
 
-      if (!action && !request.skipMemoryExtraction && useSettingsStore.getState().settings.ai.memoryEnabled) {
+      const podcastOriginAttached = !podcastAttempt || isPodcastEpisodeOriginViewAttached(sessionKey, podcastViewIdRef.current);
+      if (!action && !request.skipMemoryExtraction && useSettingsStore.getState().settings.ai.memoryEnabled && podcastOriginAttached) {
         const chatHistory = [...messages, userMessage, assistantMessage].map((m) => {
           let mappedRole: "System" | "User" | "Assistant" = "System";
           if (m.role === "user") mappedRole = "User";
@@ -1678,10 +2180,11 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         });
       }
 
-      if (toolCalls.length > 0 && isCurrentRequest(conversationKeyAtStart)) {
-        const results = await executeToolCalls(assistantMessage.id, toolCalls, response.sourceContext, () => isCurrentRequest(conversationKeyAtStart));
+      if (toolCalls.length > 0 && isCurrentRequest(conversationKeyAtStart) && podcastOriginAttached) {
+        const results = await executeToolCalls(assistantMessage.id, toolCalls, response.sourceContext, () =>
+          isCurrentRequest(conversationKeyAtStart) && (!podcastAttempt || isPodcastEpisodeOriginViewAttached(sessionKey, podcastViewIdRef.current)));
         const confirmation = buildConfirmationMessage(results);
-        if (confirmation) {
+        if (confirmation && (!podcastAttempt || isPodcastEpisodeOriginViewAttached(sessionKey, podcastViewIdRef.current))) {
           const confirmationMessage: Message = {
             id: `assistant-confirm-${Date.now()}`,
             role: "assistant",
@@ -1692,6 +2195,11 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         }
       }
     } catch (error) {
+      if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) return;
+      const errorText = error instanceof Error ? error.message : String(error);
+      if (podcastAttempt && isCurrentRequest(conversationKeyAtStart)) {
+        updateStoredPodcastTurnStatus(sessionKey, userMessage.id, podcastAttempt.id, "failed", errorText);
+      }
       if (request.restoreInputOnError !== undefined && isCurrentRequest(conversationKeyAtStart)) {
         setInput(request.restoreInputOnError);
         historyDraftRef.current = request.restoreInputOnError;
@@ -1707,8 +2215,21 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
       };
       appendMessagesIfSameConversation(conversationKeyAtStart, (prev) => [...prev, errorMessage]);
     } finally {
+      if (chatAbortRef.current === controller) chatAbortRef.current = null;
+      setPendingReply((current) => current?.attemptId === flightId ? undefined : current);
       if (actionFlightRef.current === flightId) actionFlightRef.current = null;
-      if (isCurrentRequest(conversationKeyAtStart)) {
+      if (podcastAttempt) {
+        const activeAttempt = getPodcastEpisodeAttempt(sessionKey);
+        if (activeAttempt?.id === podcastAttempt.id) {
+          if (!isCurrentRequest(conversationKeyAtStart)) {
+            updateStoredPodcastTurnStatus(sessionKey, userMessage.id, podcastAttempt.id, "interrupted");
+          }
+          finishPodcastEpisodeAttempt(sessionKey, podcastAttempt.id);
+          notifyPodcastConversationChanged(sessionKey);
+        }
+        if (podcastAttemptRef.current === podcastAttempt.id) podcastAttemptRef.current = null;
+      }
+      if (isCurrentPanelEpoch(conversationKeyAtStart)) {
         toolExecutionContextRef.current = {};
         setFlashcardGeneratingMessageId(null);
         setIsLoading(false);
@@ -1730,8 +2251,15 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
       skipLocalCommands: true, skipMemoryExtraction: true,
     });
   };
-  const stopContextAction = () => {
+  const stopAssistantTurn = () => {
+    if (isPodcastSession) {
+      stopPodcastTurn();
+      return;
+    }
     const action = [...messages].reverse().find(m => m.role === 'user')?.action;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setPendingReply(undefined);
     requestEpochRef.current += 1; actionFlightRef.current = null; setIsLoading(false);
     if (action) setMessages(prev => [...prev, { id: `stopped-${Date.now()}`, role: 'system', content: t('assistant.actions.stopped'), action, actionError: true, timestamp: Date.now() }]);
   };
@@ -1754,6 +2282,7 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
 
     await submitAssistantRequest({
       requestContent: userInput,
+      replyQuote: replyQuote?.excerpt,
       images,
       restoreInputOnError: userInput,
     });
@@ -1880,10 +2409,11 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
     if (!documentId || context?.extractId) throw new Error("Select sections from one source document before running the agent.");
     const focused = await resolveScopedSectionContext({ selectedSections: sections, availableSections: assistantSectionFlat, documentId,
       maxTokens: Number.MAX_SAFE_INTEGER / 8, loadCanonicalText: () => loadDocumentQaText(documentId, { getDocument, extractDocumentText }),
+      pdfPageSource: context?.getPdfPageSource?.(),
       rebuildAvailableSections: (text) => buildSectionsSnapshot(documentId, text, useDocumentOutlineStore.getState().getOutline(documentId)).flat });
     if (!focused.ok) throw new Error(`Could not load the selected sections: ${focused.unresolved.map(describeSectionDiagnostic).join("; ")}. Reselect them; no request was made.`);
     return { documentId, title: focused.labels.join("; "), text: focused.content, sectionId: focused.source.sectionIds.join(","), source: focused.source, bodies: focused.bodySegments };
-  }, [selectedSectionNodes, context?.documentId, context?.extractId, assistantSectionFlat]);
+  }, [selectedSectionNodes, context?.documentId, context?.extractId, context?.getPdfPageSource, assistantSectionFlat]);
 
   const appendAgentSystemMessage = useCallback(
     (conversationKeyAtStart: string, content: string) => {
@@ -1917,6 +2447,10 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
       userInput?: string;
     }) => {
       if (isLoading) return;
+      if (isSubscriptionProvider(effectiveProvider)) {
+        setAgentNotice(subscriptionAgentUnavailable);
+        return;
+      }
       const conversationKeyAtStart = `${activeConversationKeyRef.current}:${requestEpochRef.current}`;
       const ownerRevision = requestEpochRef.current;
       const userText = request.userInput ?? request.intent;
@@ -2287,10 +2821,15 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
 
   const callLLM = async (
     prompt: string,
-    contextData: Record<string, unknown>,
+    contextData: Record<string, unknown> & {
+      replyQuote?: string;
+      signal?: AbortSignal;
+      onProgress?: (stage: "sources" | "model" | "tools" | "validation") => void;
+      onPreview?: (text: string) => void;
+    },
     isTwentyRules?: boolean,
     throwOnLlmError?: boolean,
-  ): Promise<{ content: string; toolCalls?: ToolCall[]; imagesStripped?: boolean; modelName?: string; sourceContext?: SectionSourceReference; diagnostics?: StructuredTurnDiagnostics; sourceCoverage?: "full" | "window" | "chunks" | "hierarchical-full" | "none" }> => {
+  ): Promise<{ content: string; toolCalls?: ToolCall[]; imagesStripped?: boolean; modelName?: string; sourceContext?: SectionSourceReference; pdfPageCitations?: Citation[]; diagnostics?: StructuredTurnDiagnostics; sourceCoverage?: "full" | "window" | "chunks" | "hierarchical-full" | "none" }> => {
     const mentionCandidates = selectionSection
       ? [selectionSection, ...assistantSectionFlat]
       : assistantSectionFlat;
@@ -2355,23 +2894,35 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
       const sourceContentOverride = typeof contextData.sourceContentOverride === "string"
         ? contextData.sourceContentOverride.trim()
         : "";
+      const pdfSectionSource = promptSectionNodes.length > 0 ? llmContext?.getPdfPageSource?.() : undefined;
+      const usesPdfSections = pdfSectionSource && !parsePdfPageRequest(prompt);
 
-      const resolvedContext = sourceContentOverride
+      const resolvedContext: ResolvedAssistantContext = sourceContentOverride || usesPdfSections
         ? {
             status: "ready" as const,
             content: sourceContentOverride,
             source: "document" as const,
             coverage: undefined,
+            pageScoped: false,
           }
         : llmContext?.resolveForPrompt
-          ? await llmContext.resolveForPrompt(prompt)
+          ? await llmContext.resolveForPrompt(prompt, {
+              documentId: llmContext.documentId,
+              signal: contextData.signal,
+              usesLibraryScope: turnScope === "library",
+              sourceTokenBudget: pdfSourceTokenBudget(promptBudget, effectivePrompt, contextData.conversationHistory as Message[], toolInstruction + (providerConfig?.systemPrompt ?? "")),
+            })
           : {
               status: llmContext?.status ?? "ready",
               coverage: undefined,
+              pageScoped: false,
               content: typeof llmContext?.content === "string" ? llmContext.content : undefined,
               source: (llmContext?.source as any) ?? "document",
               message: llmContext?.statusMessage,
             };
+      if (resolvedContext.pdfPagesRequested && (resolvedContext.status !== "ready" || promptSectionNodes.length > 0)) {
+        return { content: resolvedContext.message ?? "Send a PDF page range and attached sections as separate requests so each answer uses the intended source." };
+      }
 
       const selectionNodes = promptSectionNodes.filter(
         (n) => n.source === "selection" || n.source === "media-transcript",
@@ -2403,12 +2954,15 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         const realDocumentId = documentId && !llmContext.extractId && !documentId.startsWith("extract:") ? documentId : undefined;
         const available = [ ...(selectionSection ? [selectionSection] : []), ...assistantSectionFlat ];
         const focused = await resolveScopedSectionContext({ selectedSections: promptSectionNodes, availableSections: available,
-          documentId: documentId ?? attachedKey, maxTokens: Math.min(effectiveContextWindow, scopedTokens), currentText: llmContext.content,
+          documentId: documentId ?? attachedKey,
+          maxTokens: usesPdfSections ? pdfSourceTokenBudget(promptBudget, effectivePrompt, contextData.conversationHistory as Message[], toolInstruction + (providerConfig?.systemPrompt ?? "")) : Math.min(effectiveContextWindow, scopedTokens),
+          currentText: llmContext.content, pdfPageSource: pdfSectionSource, signal: contextData.signal,
           loadCanonicalText: () => realDocumentId ? loadDocumentQaText(realDocumentId, { getDocument, extractDocumentText }) : Promise.resolve(llmContext.content ?? ""),
           rebuildAvailableSections: (text) => [ ...(selectionSection ? [selectionSection] : []), ...buildSectionsSnapshot(documentId ?? attachedKey, text, realDocumentId ? useDocumentOutlineStore.getState().getOutline(realDocumentId) : undefined).flat ] });
         if (!focused.ok) throw new Error(`Could not focus the selected sections: ${focused.unresolved.map(describeSectionDiagnostic).join("; ")}. Reselect them before sending; no request was made.`);
         finalResolvedContent = focused.content;
         sourceContext = focused.source;
+        sourceCoverageForRequest = focused.truncated ? "window" : "chunks";
         selectionTruncated = focused.truncated;
         if (selectionNodes.length) selectionContext = focused.content;
         const request = createDocumentQaRequestContent({ documentContext: focused.content, userQuestion: prompt.replace(/#{([^}]+)}/g, "").trim(), focusLabel: focused.labels.join(", ") });
@@ -2428,6 +2982,7 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
 
       if ((!contextContent || resolvedContext.status !== "ready")
           && llmContext?.type === "document" && llmContext.documentId
+          && !resolvedContext.pageScoped
           && promptSectionNodes.length === 0) {
         const fallbackText = (await loadDocumentQaText(
           llmContext.documentId,
@@ -2445,7 +3000,8 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
       // highlight is gone the resolver no longer contains the selection, so
       // re-inject the pinned excerpt first to keep follow-ups grounded.
       const pinnedApplies = Boolean(
-        pinnedSelection?.excerpt && !sourceContentOverride && !action && promptSectionNodes.length === 0 &&
+        pinnedSelection?.excerpt && !contextData.replyQuote && !sourceContentOverride && !action && promptSectionNodes.length === 0 &&
+        !resolvedContext.pdfPagesRequested &&
         !hasExplicitSelectionContext &&
         llmContext?.type === "document" &&
         (!pinnedSelection.documentId || !llmContext?.documentId || pinnedSelection.documentId === llmContext.documentId) &&
@@ -2459,10 +3015,13 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         finalResolvedContent = `${SELECTION_PRECEDENCE_INSTRUCTION}\n\n${passage.content}`;
         contextContent = finalResolvedContent.trim();
       }
+      if (resolvedContext.pageScoped && resolvedContext.status !== "ready" && !contextContent) {
+        return { content: resolvedContext.message ?? "Text from the current PDF page is unavailable." };
+      }
       // Explicit expansion (assistant-external-lookup): doc-first answer, then
       // broader background. Brave runs only on explicit trigger; failures and
       // missing keys degrade to knowledge-only with a disclosure note.
-      const wantsExpansion = shouldExpandBeyondDocument(prompt, false, scope);
+      const wantsExpansion = !resolvedContext.pdfPagesRequested && shouldExpandBeyondDocument(prompt, false, scope);
       if (wantsExpansion && !sourceContentOverride && llmContext?.type === "document") {
         const expansionInstruction = buildDocFirstExpansionInstruction();
         if (!resolvedUserPrompt.includes("Answer from the selection")) {
@@ -2500,9 +3059,10 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
       // better grounding for the whole document. Oversized documents keep the
       // window and are marked partial so the answer cannot claim exhaustiveness.
       if (scope === "document") {
-        sourceCoverageForRequest = resolvedContext.coverage;
+        sourceCoverageForRequest ??= resolvedContext.coverage;
         if (
           isWholeDocumentRequest(effectivePrompt) &&
+          !resolvedContext.pageScoped &&
           !llmContext?.extractId &&
           !sourceContentOverride &&
           !hasExplicitSelectionContext &&
@@ -2550,20 +3110,26 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
           : effectivePrompt;
         const fmResponse = await runAssistantTurn({
           action,
-          scope: turnScope, userQuestion: appleFmUserPrompt, sourceType: llmContext?.type,
+          signal: contextData.signal as AbortSignal,
+          onProgress: contextData.onProgress,
+          onPreview: contextData.onPreview,
+          scope: turnScope, userQuestion: appleFmUserPrompt, replyQuote: contextData.replyQuote, sourceType: llmContext?.type,
           sourceId: toolExecutionContextRef.current.sourceEnvelope?.documentId ?? llmContext?.documentId, sourceEnvelope: toolExecutionContextRef.current.sourceEnvelope, sourceTitle: action?.target.title ?? llmContext?.metadata?.title ?? assistantDocumentTitle,
           sourceContent: contextContent, sourceCoverage: sourceCoverageForRequest,
-          explicitSourceContent: Boolean(sourceContentOverride || pinnedApplies || promptSectionNodes.length || toolExecutionContextRef.current.sourceEnvelope?.kind === "extract"),
+          pdfPageEvidence: resolvedContext.pdfPageEvidence,
+          explicitSourceContent: Boolean(resolvedContext.pageScoped || sourceContentOverride || pinnedApplies || promptSectionNodes.length || toolExecutionContextRef.current.sourceEnvelope?.kind === "extract"),
           playbackTimeSeconds: llmContext?.position?.currentTime,
           history: (contextData.conversationHistory as Message[]).map((m) => ({ ...m, images: m.images?.map((image) => image.dataUrl) })), tools: turnTools,
           provider: "apple-foundation", isTwentyRules, twentyRulesPrompt: buildTwentyRulesSystemPrompt(),
           documentsForPrivacyCheck: privacyDocuments ?? (llmContext?.documentId ? [await getDocument(llmContext.documentId)] : []),
           strictLocalOnly: useSettingsStore.getState().settings.ai.strictLocalOnly,
-          chatExecutor: async ({ messages, context: source }) => runAssistantAppleFmChat({
+          chatExecutor: async ({ messages, context: source, signal, onChunk }) => runAssistantAppleFmChat({
             systemInstruction: String(messages[0].content),
             conversationHistory: messages.slice(1, -1).map((m) => ({ role: m.role, content: String(m.content) })),
             userPrompt: String(messages.at(-1)?.content ?? appleFmUserPrompt), documentContext: source.content,
             maxOutputTokens: contextWindowTokens,
+            signal,
+            onChunk,
           }),
         });
         setSuggestSwitchToChat(Boolean(fmResponse.suggestSwitchToChat));
@@ -2573,6 +3139,7 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
           imagesStripped,
           modelName: appleFmProviderLabel,
           sourceContext,
+          pdfPageCitations: fmResponse.pdfPageCitations,
           diagnostics: fmResponse.turnDiagnostics ?? fmResponse.diagnostics?.turnDiagnostics,
           sourceCoverage: fmResponse.sourceCoverage,
         };
@@ -2608,16 +3175,24 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
       const imagesStripped = Boolean(currentUserImages?.length && !supportsVision(effectiveProvider, modelName));
       const response = await runAssistantTurn({
         action,
-        scope: turnScope, userQuestion: resolvedUserPrompt, history: (contextData.conversationHistory as Message[]).map((m) => ({
+        signal: contextData.signal as AbortSignal,
+        onProgress: contextData.onProgress,
+        onPreview: contextData.onPreview,
+        subscriptionDiagramQuestion: !action && !currentUserImages?.length && !hasSectionMentions &&
+          (!llmContext || llmContext.type === "general") && resolvedUserPrompt === prompt &&
+          contextData.subscriptionDiagramQuestion === prompt ? prompt : undefined,
+        scope: turnScope, userQuestion: resolvedUserPrompt, replyQuote: contextData.replyQuote, history: (contextData.conversationHistory as Message[]).map((m) => ({
           ...m, content: m.role === "assistant" ? getAssistantAnswer(m.content) : m.content,
           images: m.images?.map((image) => image.dataUrl),
         })),
         sourceType: llmContext?.type ?? "general", sourceId: toolExecutionContextRef.current.sourceEnvelope?.documentId ?? llmContext?.documentId, sourceEnvelope: toolExecutionContextRef.current.sourceEnvelope,
         sourceTitle: action?.target.title ?? llmContext?.metadata?.title ?? assistantDocumentTitle, sourceUrl: llmContext?.url,
-        sourceContent: contextContent, selectionExcerpt: action ? undefined : pinnedSelection?.excerpt ?? llmContext?.selection,
+        sourceContent: contextContent, selectionExcerpt: action || contextData.replyQuote ? undefined : pinnedSelection?.excerpt ?? llmContext?.selection,
         sourceCoverage: sourceCoverageForRequest,
+        pdfPageEvidence: resolvedContext.pdfPageEvidence,
         explicitSourceContent: Boolean(
-          (sourceContentOverride && (!action || action.target.kind !== "document")) ||
+          resolvedContext.pageScoped ||
+            (sourceContentOverride && (!action || action.target.kind !== "document")) ||
             pinnedApplies ||
             promptSectionNodes.length ||
             toolExecutionContextRef.current.sourceEnvelope?.kind === "extract"
@@ -2634,7 +3209,7 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         tools: turnTools, isTwentyRules, twentyRulesPrompt: buildTwentyRulesSystemPrompt(),
         systemInstruction: [provider.systemPrompt, toolInstruction].filter(Boolean).join("\n\n"),
         userImages: imagesStripped ? undefined : currentUserImages?.map((image) => image.dataUrl),
-        libraryExecutor: async ({ rewrittenQuery, history, contextPassage, contextBudgetTokens, k }) => {
+        libraryExecutor: async ({ query, rewrittenQuery, history, contextPassage, replyQuote, contextBudgetTokens, k, signal, onProgress, onAnswerPreview }) => {
           const [{ askLibrary }, { resolveEmbeddingConfigForRag }, guards] = await Promise.all([
             import("../../lib/ai/tasks/definitions/libraryTask"), import("./ragConfig"),
             import("../../lib/ai/assistant/retrievalGuards"),
@@ -2656,15 +3231,19 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
           }
           const filters = guards.resolveRetrievalFilters(scope, frozen);
           return askLibrary({
-            query: rewrittenQuery,
+            query: replyQuote ? query : rewrittenQuery,
             provider: new PinnedCloudProvider(provider),
             history,
             contextPassage,
+            replyQuote,
             contextBudgetTokens,
             k,
             config,
             filters,
             evidenceScope: scope === "library" ? "library" : "document",
+            signal,
+            onProgress,
+            onAnswerPreview,
           });
         },
       });
@@ -2675,10 +3254,12 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         imagesStripped,
         modelName,
         sourceContext,
+        pdfPageCitations: response.pdfPageCitations,
         diagnostics: response.turnDiagnostics ?? response.diagnostics?.turnDiagnostics,
         sourceCoverage: response.sourceCoverage,
       };
     } catch (error) {
+      if (contextData.signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
       if (libraryGenerationFailureMessage(error)) throw error;
       console.error("LLM API error:", error);
       if (hasSectionMentions || throwOnLlmError) throw error;
@@ -2705,7 +3286,7 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
     stillCurrent: () => boolean = () => true,
   ) => {
     const capturedToolContext = { ...toolExecutionContextRef.current };
-    const results: Array<{ name: string; status: "success" | "error"; count?: number; error?: string }> = [];
+    const results: ToolExecutionResult[] = [];
     // Track deck names created in this batch so we can tag subsequent cards with matching tags
     const batchDeckNames: string[] = [];
     const createsCards = calls.some((call) => CARD_CREATION_TOOL_NAMES.has(call.name));
@@ -2791,8 +3372,17 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
         // Batch receipts are authoritative even when the envelope is partial.
         if (call.name === "batch_create_cards") {
           const outcome = summarizeBatchCardResults(result, createdCount);
+          const typeCounts = countSavedBatchCardTypes(result, Array.isArray(parameters.cards) ? parameters.cards : []);
           updateToolCall(messageId, index, { result, status: outcome.failed > 0 ? "error" : "success" });
-          if (outcome.saved > 0) results.push({ name: call.name, status: "success", count: outcome.saved });
+          if (outcome.saved > 0) {
+            results.push({
+              name: call.name,
+              status: "success",
+              count: outcome.saved,
+              qaCount: typeCounts.qa,
+              clozeCount: typeCounts.cloze,
+            });
+          }
           if (outcome.failed > 0) results.push({ name: call.name, status: "error", count: outcome.failed, error: translateRecentFeature("i18nAudit.ui.some-cards-could-not-be-save.b64aa3d9") });
         } else if (result.isError) {
           updateToolCall(messageId, index, { result, status: "error" });
@@ -2803,7 +3393,13 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
           results.push({ name: call.name, status: "error", count: 1, error });
         } else {
           updateToolCall(messageId, index, { result, status: "success" });
-          results.push({ name: call.name, status: "success", count: createdCount });
+          results.push({
+            name: call.name,
+            status: "success",
+            count: createdCount,
+            ...(call.name === "create_qa_card" ? { qaCount: createdCount, clozeCount: 0 } : {}),
+            ...(call.name === "create_cloze_card" ? { qaCount: 0, clozeCount: createdCount } : {}),
+          });
         }
 
         // The extract was created directly by the Rust-side MCP tool, bypassing
@@ -2855,47 +3451,6 @@ When you ask me to create flashcards or extracts, I'll use tool calls like:
     }
 
     return results;
-  };
-
-  const buildConfirmationMessage = (results: Array<{ name: string; status: "success" | "error"; count?: number; error?: string }>) => {
-    const succeeded = results.filter((r) => r.status === "success");
-    const failed = results.filter((r) => r.status === "error");
-
-    const parts: string[] = [];
-
-    if (succeeded.length > 0) {
-      const counts: Record<string, number> = {};
-      succeeded.forEach((r) => {
-        counts[r.name] = (counts[r.name] || 0) + (r.count ?? 1);
-      });
-
-      const hasCards = counts["create_qa_card"] || counts["create_cloze_card"] || counts["batch_create_cards"];
-      const hasDeck = counts["create_deck"];
-
-      if (hasDeck && !hasCards) {
-        // Deck was created but no cards — likely the LLM didn't include card calls
-        parts.push(`⚠️ Deck created but no flashcards were saved. The AI may have only created the deck without the card tool calls. Try asking again to add cards.`);
-      } else {
-        const summaries = Object.entries(counts).map(([name, count]) => {
-          const label = name === "create_qa_card" || name === "create_cloze_card" || name === "batch_create_cards"
-            ? translateRecentFeature("i18nAudit.ui.var0-flashcard-var1.34ff2e67", {var0: count, var1: count > 1 ? "s" : ""})
-            : name === "create_extract"
-              ? translateRecentFeature("i18nAudit.ui.var0-extract-var1.bd5ba038", {var0: count, var1: count > 1 ? "s" : ""})
-              : name === "create_document"
-                ? translateRecentFeature("i18nAudit.ui.var0-document-var1.f1c21426", {var0: count, var1: count > 1 ? "s" : ""})
-                : `${count} ${name}${count > 1 ? "s" : ""}`;
-          return label;
-        });
-        parts.push(`Created ${summaries.join(", ")} and saved to your library.`);
-      }
-    }
-
-    if (failed.length > 0) {
-      const errors = failed.map((r) => `${r.name}: ${r.error}`).join("; ");
-      parts.push(`Failed: ${errors}`);
-    }
-
-    return parts.join(" ");
   };
 
   const updateToolCall = (messageId: string, index: number, updates: Partial<ToolCall>) => {
@@ -3469,6 +4024,18 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
     }
   };
 
+  const handleRetryPodcastTurn = (targetMessage: Message) => {
+    if (!isPodcastSession || isLoading || !targetMessage.podcastTurn ||
+      !["failed", "interrupted", "stopped"].includes(targetMessage.podcastTurn.status)) return;
+    setInput("");
+    historyDraftRef.current = "";
+    void submitAssistantRequest({
+      requestContent: targetMessage.content,
+      displayContent: targetMessage.content,
+      reuseUserMessageId: targetMessage.id,
+    });
+  };
+
   const handleCopyEntireChat = async () => {
     if (messages.length === 0) return;
     const conversationMessages = getConversationMessages();
@@ -3493,7 +4060,41 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
     }
   };
 
+  const archiveActiveMobileChat = useCallback(() => {
+    if (!isMobileSession) return;
+    const savedId = saveMobileChatToHistory(
+      {
+        id: activeMobileChatId,
+        messages,
+        scope,
+        input,
+        agentDraft,
+      },
+      t("assistant.history.untitled")
+    );
+    if (savedId) {
+      setMobileHistoryEntries(readMobileChatHistory());
+    }
+  }, [isMobileSession, activeMobileChatId, messages, scope, input, agentDraft, t]);
+
+  const stopPodcastTurn = () => {
+    if (!isPodcastSession) return;
+    const attempt = invalidatePodcastEpisodeAttempt(sessionKey);
+    if (!attempt) return;
+    updateStoredPodcastTurnStatus(sessionKey, attempt.userMessageId, attempt.id, "stopped");
+    setMessages(readStoredConversations()[sessionKey]?.messages ?? []);
+    if (podcastAttemptRef.current === attempt.id) podcastAttemptRef.current = null;
+    requestEpochRef.current += 1;
+    actionFlightRef.current = null;
+    setIsLoading(false);
+    notifyPodcastConversationChanged(sessionKey);
+  };
+
   const handleClearChat = () => {
+    const hadVisibleMessages = isMobileSession && (messages.some((m) => m.role !== "system") || Boolean(agentDraft));
+    if (isMobileSession) {
+      archiveActiveMobileChat();
+    }
     dictation.cancel();
     actionFlightRef.current = null;
     requestEpochRef.current += 1;
@@ -3502,15 +4103,108 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
     setAgentProgress(null);
     setAgentDraft(undefined);
     setIsLoading(false);
+    if (isPodcastSession) {
+      invalidatePodcastEpisodeAttempt(sessionKey);
+      podcastAttemptRef.current = null;
+      updateStoredPodcastConversation(sessionKey, (conversation) => ({
+        ...conversation,
+        messages: [],
+        input: "",
+        scope: "chat",
+        agentDraft: undefined,
+      }));
+      setInput("");
+      setScope("chat");
+      notifyPodcastConversationChanged(sessionKey);
+    }
+    setPinnedReply(null);
     setMessages([]);
+    const siblingKey = getSiblingDocumentVideoKey(context, sessionKey);
+    if (siblingKey) {
+      const conversations = readStoredConversations();
+      if (conversations[siblingKey]) {
+        delete conversations[siblingKey];
+        writeStoredConversations(conversations);
+      }
+    }
     if (isMobileSession) {
+      setActiveMobileChatId(undefined);
+      setMobileHistoryOpen(false);
       setInput("");
       setScope("chat");
       setPinnedSelection(null);
       setSelectedSectionNodes([]);
       clearAttachedImages();
+      toast.success(
+        hadVisibleMessages
+          ? t("assistant.history.startedNew")
+          : translateRecentFeature("i18nAudit.ui.chat-history-cleared.2730c0af")
+      );
+      return;
     }
     toast.success(translateRecentFeature("i18nAudit.ui.chat-history-cleared.2730c0af"));
+  };
+
+  const openMobileHistory = () => {
+    if (!isMobilePresentation) return;
+    if (activeMobileChatId && (messages.some((m) => m.role !== "system") || Boolean(agentDraft))) {
+      saveMobileChatToHistory(
+        { id: activeMobileChatId, messages, scope, input, agentDraft },
+        t("assistant.history.untitled")
+      );
+    }
+    setMobileHistoryEntries(readMobileChatHistory());
+    setIsSourceMenuOpen(false);
+    setActionsMenuOpen(false);
+    setIsComposerMenuOpen(false);
+    setIsModelDropdownOpen(false);
+    setMobileHistoryOpen(true);
+    if (mobileSheet?.detent === "partial") mobileSheet.onToggleDetent();
+  };
+
+  const closeMobileHistory = () => setMobileHistoryOpen(false);
+
+  const toggleMobileHistory = () => {
+    if (mobileHistoryOpen) {
+      closeMobileHistory();
+    } else {
+      openMobileHistory();
+    }
+  };
+
+  const handleSelectMobileHistoryEntry = (entry: MobileChatHistoryEntry) => {
+    if (entry.id === activeMobileChatId) {
+      setMobileHistoryOpen(false);
+      return;
+    }
+    archiveActiveMobileChat();
+    dictation.cancel();
+    actionFlightRef.current = null;
+    requestEpochRef.current += 1;
+    agentAbortRef.current?.abort();
+    agentAbortRef.current = null;
+    setAgentProgress(null);
+    setIsLoading(false);
+    setPinnedReply(null);
+    setPinnedSelection(null);
+    setSelectedSectionNodes([]);
+    clearAttachedImages();
+    setActiveMobileChatId(entry.id);
+    setMessages(entry.messages as Message[]);
+    setAgentDraft(entry.agentDraft);
+    setScope(entry.scope);
+    setInput(entry.input);
+    historyDraftRef.current = entry.input;
+    setHistoryIndex(null);
+    setMobileHistoryOpen(false);
+  };
+
+  const handleDeleteMobileHistoryEntry = (id: string) => {
+    const next = deleteMobileChatFromHistory(id);
+    setMobileHistoryEntries(next);
+    if (activeMobileChatId === id) {
+      setActiveMobileChatId(undefined);
+    }
   };
 
   const handleContextMenu = useCallback(
@@ -3545,7 +4239,9 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
             label: translateRecentFeature("i18nAudit.ui.ask-about-selection.0ac93cf3"),
             icon: <ChatCircleText className="w-4 h-4" />,
             onClick: () => {
-              setInput((prev) => (prev ? `${prev}\n\n> ${selectionText}\n` : `> ${selectionText}\n`));
+              if (!pinReplySelection()) {
+                setInput((prev) => (prev ? `${prev}\n\n> ${selectionText}\n` : `> ${selectionText}\n`));
+              }
               textareaRef.current?.focus();
             },
           },
@@ -3672,7 +4368,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
 
       assistantContextMenu.showMenu(position, items);
     },
-    [assistantContextMenu, context, messages]
+    [assistantContextMenu, context, messages, pinReplySelection]
   );
 
   useEffect(() => {
@@ -3730,6 +4426,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
   const currentProvider = providers.find((p) => p.id === effectiveProvider);
 
   const handleProviderChange = (providerId: AssistantProviderId) => {
+    setProviderOverride({ provider: providerId, defaultAtSelection: defaultSubscription });
     setSelectedProvider(providerId);
     onProviderChange?.(providerId);
   };
@@ -3737,7 +4434,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
   const canSend = (input.trim().length > 0 || attachedImages.length > 0) && !isLoading;
   const mobileSheet = mobilePresentation?.sheet;
   const openActionMenu = () => {
-    setIsSourceMenuOpen(false); setIsModelDropdownOpen(false); setMenuStartsAtActions(true);
+    setIsSourceMenuOpen(false); setIsModelDropdownOpen(false); setMobileHistoryOpen(false); setMenuStartsAtActions(true);
     if (mobilePresentation) setIsComposerMenuOpen(open => !open); else setActionsMenuOpen(open => !open);
   };
   const actionProps = { cardToolsReady: availableTools.some(tool => CARD_ACTION_TOOLS.has(tool.name)), resolution: actionResolution, scope, providerReady: actionProviderReady, busy: isLoading, onRun: runContextAction };
@@ -3756,6 +4453,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
     }
     setIsSourceMenuOpen(false);
     setActionsMenuOpen(false);
+    setMobileHistoryOpen(false);
     setIsModelDropdownOpen(true);
     if (isMobilePresentation) {
       setIsComposerMenuOpen(false);
@@ -3778,6 +4476,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
   return (
     <div
       ref={panelRef}
+      data-assistant-panel="true"
       data-paper-surface="chrome" className={`flex flex-col h-full max-h-full min-h-0 overflow-hidden bg-card ${position === "right" ? "border-l" : "border-r"} border-border relative ${className}`}
       style={{ width: fillContainer ? "100%" : isCollapsed ? "auto" : width, containerType: "size" }}
       onContextMenu={(e) => handleContextMenu(e)}
@@ -3846,7 +4545,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
                   ${mobilePresentation ? "min-h-10 gap-1 px-2" : "px-2.5 py-1"}
                   ${isModelDropdownOpen ? "border-primary ring-2 ring-primary/10 bg-muted/30" : ""}
                 `}
-                title={translateRecentFeature("i18nAudit.ui.change-active-ai-model.bbc02d05")}
+                title={effectiveProvider === "chatgpt-plan" ? "Using ChatGPT plan" : translateRecentFeature("i18nAudit.ui.change-active-ai-model.bbc02d05")}
               >
                 {/* Pulsing indicator dot */}
                 {!mobilePresentation && <span className="relative flex h-1.5 w-1.5">
@@ -3885,6 +4584,10 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
                 }`} />
               </button>
 
+              {effectiveProvider === "chatgpt-plan" && !mobilePresentation && (
+                <a className="text-xs text-muted-foreground underline" href="https://chatgpt.com/settings/usage"
+                  target="_blank" rel="noreferrer">ChatGPT plan usage</a>
+              )}
               {/* Desktop AI Engine Center menu — mobile uses the in-sheet picker below. */}
               {!isMobilePresentation && isModelDropdownOpen && (
                 <>
@@ -3918,6 +4621,11 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
               )}
             </div>
 
+            {offerAntigravityChat && (
+              <button type="button" className="md-state min-h-10 rounded-full px-3 text-xs text-muted-foreground"
+                onClick={() => setAntigravityOpen(true)}>Antigravity chat</button>
+            )}
+            {offerAntigravityChat && antigravityOpen && <AntigravityChatDialog onClose={() => setAntigravityOpen(false)} />}
             {/* Explicit secondary Learning Agent mode. Ordinary chat is the
                 default; this only selects the agent path on submit. */}
             <div
@@ -3970,6 +4678,29 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
               </button>
             </div>
           </div>
+          {/* Mobile chat history & new chat controls */}
+          {mobilePresentation && (
+            <>
+              <button
+                ref={historyTriggerRef}
+                type="button"
+                onClick={toggleMobileHistory}
+                aria-expanded={mobileHistoryOpen}
+                aria-label={t("assistant.history.title")}
+                className={`md-state flex min-h-10 min-w-10 items-center justify-center rounded-full ${mobileHistoryOpen ? "bg-muted text-primary" : "text-foreground"}`}
+              >
+                <ClockCounterClockwise size={18} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={handleClearChat}
+                aria-label={t("assistant.history.newChat")}
+                className="md-state flex min-h-10 min-w-10 items-center justify-center rounded-full text-foreground"
+              >
+                <NotePencil size={18} aria-hidden="true" />
+              </button>
+            </>
+          )}
           {/* Mobile expand/collapse — the handle also toggles, this keeps an explicit control. */}
           {mobileSheet?.hasPartial && <button
             type="button"
@@ -4032,8 +4763,22 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
         />
       )}
 
+      {/* Mobile Chat History — an in-flow sheet body, never an overlay. */}
+      {isMobilePresentation && mobileHistoryOpen && !mobileModelPickerOpen && (
+        <MobileChatHistory
+          className="mx-2 mb-2"
+          entries={mobileHistoryEntries}
+          activeChatId={activeMobileChatId}
+          onSelect={handleSelectMobileHistoryEntry}
+          onDelete={handleDeleteMobileHistoryEntry}
+          onNewConversation={handleClearChat}
+          onClose={closeMobileHistory}
+          returnFocusRef={historyTriggerRef}
+        />
+      )}
+
       {/* Context Banner */}
-      {showContextBanner && !mobileModelPickerOpen && (
+      {showContextBanner && !mobileModelPickerOpen && !mobileHistoryOpen && (
         <div className="px-3 py-2 bg-muted/50 border-b border-border text-xs text-muted-foreground">
           <div className="flex items-center gap-2">
             {context.type === "document" && <TextT className="w-3 h-3" />}
@@ -4052,13 +4797,13 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
         </div>
       )}
 
-      {!mobileModelPickerOpen && composerMode === "chat" && suggestSwitchToChat && scope !== "chat" && <button type="button" onClick={() => { setScope("chat"); setSuggestSwitchToChat(false); }} className="md-state min-h-10 px-3 text-sm text-primary underline focus-visible:ring-2 focus-visible:ring-primary">{t("assistant.answerFrom.useGeneralKnowledge")}</button>}
+      {!mobileModelPickerOpen && !mobileHistoryOpen && composerMode === "chat" && suggestSwitchToChat && scope !== "chat" && <button type="button" onClick={() => { setScope("chat"); setSuggestSwitchToChat(false); }} className="md-state min-h-10 px-3 text-sm text-primary underline focus-visible:ring-2 focus-visible:ring-primary">{t("assistant.answerFrom.useGeneralKnowledge")}</button>}
       {/* Messages */}
       <div
         data-assistant-messages
         ref={messagesContainerRef}
         onScroll={conversationScroll.onScroll}
-        className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3 space-y-4 ${mobileModelPickerOpen ? "hidden" : ""}`}
+        className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3 space-y-4 ${mobileModelPickerOpen || mobileHistoryOpen ? "hidden" : ""}`}
       >
         {messages.filter((m) => m.role !== "system").length === 0 ? (
           <div className="text-center text-muted-foreground text-sm py-6 space-y-4">
@@ -4164,7 +4909,8 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
             <div
               key={message.id}
               data-assistant-message-id={message.id}
-              className={`flex flex-col group ${message.role === "user" ? "items-end" : "items-start"
+              data-assistant-reply-id={message.role === "assistant" ? message.id : undefined}
+              className={`flex flex-col w-full min-w-0 group ${message.role === "user" ? "items-end" : "items-start"
                 }`}
               onContextMenu={(e) => handleContextMenu(e, message)}
             >
@@ -4196,7 +4942,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
               {/* Message Content */}
               {hasBubble && (
                 <div
-                  className={`max-w-[85%] px-3 py-2 rounded-lg text-sm ${message.role === "user"
+                  className={`max-w-[85%] min-w-0 break-words px-3 py-2 rounded-lg text-sm ${message.role === "user"
                     ? "bg-primary text-primary-foreground"
                     : message.role === "system"
                       ? "bg-muted text-muted-foreground"
@@ -4222,6 +4968,8 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
                   ) : (
                     <>
                       <AssistantResponseContent content={message.content} thinking={message.thinking} onTimestampClick={context?.type === "video" ? (seconds) => window.dispatchEvent(new CustomEvent("plethora:assistant-seek", { detail: { documentId: message.provenance?.sourceId ?? context.documentId, seconds } })) : undefined} />
+                      {Array.isArray(message.pdfPageCitations) && message.pdfPageCitations.length > 0 &&
+                        <PdfAssistantCitations citations={message.pdfPageCitations} getSource={context?.getPdfPageSource} />}
                       {(() => {
                         const badgeText = getCoverageBadgeText({
                           coverage: message.sourceCoverage,
@@ -4238,8 +4986,28 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
                       })()}
                     </>
                   )}
+                  {message.podcastTurn?.status === "pending" && !isLoading && (
+                    <div className="mt-1 text-xs opacity-75" role="status">Waiting for the reply to finish</div>
+                  )}
                 </div>
               )}
+
+              {message.role === "user" && message.podcastTurn &&
+                ["failed", "interrupted", "stopped"].includes(message.podcastTurn.status) && (
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <span>
+                      {message.podcastTurn.status === "failed"
+                        ? "Reply failed"
+                        : message.podcastTurn.status === "interrupted"
+                          ? "Reply interrupted"
+                          : "Reply stopped"}
+                    </span>
+                    <button type="button" disabled={isLoading} className={ACTION_CONTROL_CLASS}
+                      onClick={() => handleRetryPodcastTurn(message)}>
+                      {t("assistant.actions.retry")}
+                    </button>
+                  </div>
+                )}
 
               {message.generationFailure && <div className="flex flex-wrap gap-1">
                 <button type="button" disabled={isLoading} className={ACTION_CONTROL_CLASS} onClick={() => handleRetryMessage(message)}>{t("assistant.actions.retry")}</button>
@@ -4377,15 +5145,30 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
           })
         )}
         {isLoading && (
-          <div className="flex items-center gap-2 self-start text-xs text-muted-foreground" role="status">
-            <CircleNotch className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-            <span>{t("assistant.thinkingInProgress")}</span>
-            {actionFlightRef.current && <button type="button" className={ACTION_CONTROL_CLASS} onClick={stopContextAction}>{t('common.stop')}</button>}
+          <div data-pending-reply className="flex max-w-[85%] min-w-0 flex-col gap-2 self-start text-sm">
+            <div className="flex min-h-10 items-center gap-2 text-xs text-muted-foreground" role="status" aria-live="polite" aria-atomic="true">
+              <CircleNotch className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              <span>{t(CHAT_STATUS_KEYS[pendingReply?.stage ?? "preparing"])}</span>
+              {isPodcastSession && getPodcastEpisodeAttempt(sessionKey) ? (
+                <button type="button" aria-label={t("assistant.chatStatus.stopResponse")} className={ACTION_CONTROL_CLASS} onClick={stopPodcastTurn}>
+                  {t("common.stop")}
+                </button>
+              ) : chatAbortRef.current ? (
+                <button type="button" aria-label={t("common.stop")} className={ACTION_CONTROL_CLASS} onClick={stopAssistantTurn}>
+                  {t("common.stop")}
+                </button>
+              ) : null}
+            </div>
+            {pendingReply?.conversationKey === `${activeConversationKeyRef.current}:${requestEpochRef.current}` && pendingReply.text && (
+              <div className="max-w-full rounded-xl bg-muted px-3 py-2 text-foreground">
+                <AssistantResponseContent content={pendingReply.text} className="text-sm" />
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {conversationScroll.showLatest && !mobileModelPickerOpen && (
+      {conversationScroll.showLatest && !mobileModelPickerOpen && !mobileHistoryOpen && (
         <div className="flex justify-center px-3 pb-2">
           <button type="button" onClick={conversationScroll.showNewest} className="rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
             {t("assistant.scroll.latest")}
@@ -4396,7 +5179,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
       {/* Add menu — an in-flow row above the composer so it can never be clipped. */}
       {mobilePresentation && (
         <MobileComposerMenu
-          open={isComposerMenuOpen && !mobileModelPickerOpen}
+          open={isComposerMenuOpen && !mobileModelPickerOpen && !mobileHistoryOpen}
           anchorRef={composerAddRef}
           actions={composerMode === 'chat' ? renderActionMenu : undefined}
           actionsMatch={composerMode === 'chat' ? query => contextActionsMatch(query, t) : undefined}
@@ -4406,6 +5189,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
           onInsert={(command) => { setInput(command); textareaRef.current?.focus(); }}
           onAttach={() => fileInputRef.current?.click()}
           onNewConversation={handleClearChat}
+          onOpenHistory={openMobileHistory}
           onShare={messages.length > 0 ? handleShareConversation : undefined}
         />
       )}
@@ -4416,7 +5200,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
             </div>}
 
       {/* Input Area */}
-      <div data-paper-surface="inset" data-assistant-composer className={`min-h-0 max-h-[65%] flex-shrink-0 overflow-y-auto p-3 border-t border-border bg-card relative ${mobileModelPickerOpen ? "hidden" : ""}`}>
+      <div data-paper-surface="inset" data-assistant-composer className={`min-h-0 max-h-[65%] flex-shrink-0 overflow-y-auto p-3 border-t border-border bg-card relative ${mobileModelPickerOpen || mobileHistoryOpen ? "hidden" : ""}`}>
         <div className="flex flex-col gap-2">
           {/* Image Preview Strip */}
           {attachedImages.length > 0 && !(isMobilePresentation && isComposerMenuOpen) && (
@@ -4448,8 +5232,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
             </div>
           )}
 
-          {/* Pinned selection context (selection-aware-assistant) */}
-          {pinnedSelection && !(isMobilePresentation && isComposerMenuOpen) && (
+          {composerQuote && !(isMobilePresentation && isComposerMenuOpen) && (
             <div
               data-testid="selection-context-chip"
               className="flex items-start gap-2 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-1.5 text-xs"
@@ -4457,17 +5240,19 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
               <Quotes className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
               <div className="min-w-0 flex-1">
                 <div className="truncate font-medium text-foreground">
-                  {pinnedSelection.documentTitle ?? t("i18nAudit.ui.selected-text.a75ca28e")}
-                  {pinnedSelection.locator ? ` • ${pinnedSelection.locator}` : ""}
+                  {replyQuote
+                    ? t("i18nAudit.ui.assistant.26065da4")
+                    : composerQuote.documentTitle ?? t("i18nAudit.ui.selected-text.a75ca28e")}
+                  {composerQuote.locator ? ` • ${composerQuote.locator}` : ""}
                 </div>
                 <div className="line-clamp-2 text-muted-foreground">
-                  {pinnedSelection.excerpt.replace(/\s+/g, " ").slice(0, 160)}
-                  {pinnedSelection.excerpt.length > 160 ? "…" : ""}
+                  {composerQuote.excerpt.replace(/\s+/g, " ").slice(0, 160)}
+                  {composerQuote.excerpt.length > 160 ? "…" : ""}
                 </div>
               </div>
               <button
                 data-testid="selection-context-clear"
-                onClick={clearPinnedSelection}
+                onClick={replyQuote ? () => setPinnedReply(null) : clearPinnedSelection}
                 className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                 title={translateRecentFeature("i18nAudit.ui.clear-selection-context.ad8b83e6")}
                 aria-label={translateRecentFeature("i18nAudit.ui.clear-selection-context.ad8b83e6")}
@@ -4772,7 +5557,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
               onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={handleKeyDown}
               onFocus={() => { setIsInputFocused(true); setSectionsArmed(true); }}
-              onBlur={() => setIsInputFocused(false)}
+              onBlur={() => { setIsInputFocused(false); flushDraftSave(); }}
               placeholder={
                 composerMode === "agent"
                   ? t("assistant.agent.placeholder")
@@ -4792,13 +5577,13 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
                 {(input.trim().length > 0 || attachedImages.length > 0 || isLoading) && (
                   <button
                     type="button"
-                    onClick={handleSendMessage}
-                    disabled={!canSend}
-                    aria-label={translateRecentFeature("i18nAudit.ui.send-message.8345772a")}
+                    onClick={isLoading ? stopAssistantTurn : handleSendMessage}
+                    disabled={isLoading ? false : !canSend}
+                    aria-label={isLoading ? t("common.stop") : translateRecentFeature("i18nAudit.ui.send-message.8345772a")}
                     className="md-state flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground disabled:opacity-50"
                   >
                     {isLoading ? (
-                      <CircleNotch className="w-5 h-5 animate-spin" aria-hidden="true" />
+                      <Square className="w-4 h-4" weight="fill" aria-hidden="true" />
                     ) : (
                       <PaperPlaneTilt className="w-5 h-5" aria-hidden="true" />
                     )}
@@ -4816,14 +5601,14 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
                   <Images className="w-4 h-4" />
                 </button>
                 <button
-                  onClick={handleSendMessage}
-                  disabled={!canSend}
-                  aria-label={translateRecentFeature("i18nAudit.ui.send-message.8345772a")}
+                  onClick={isLoading ? stopAssistantTurn : handleSendMessage}
+                  disabled={isLoading ? false : !canSend}
+                  aria-label={isLoading ? t("common.stop") : translateRecentFeature("i18nAudit.ui.send-message.8345772a")}
                   data-agent-send
                   className="px-2 py-1 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
                 >
                   {isLoading ? (
-                    <CircleNotch className="w-4 h-4 animate-spin" />
+                    <Square className="w-3.5 h-3.5" weight="fill" />
                   ) : (
                     <PaperPlaneTilt className="w-4 h-4" />
                   )}
@@ -4891,6 +5676,7 @@ Do NOT output flashcards as plain JSON arrays, markdown, or anything other than 
         visible={assistantContextMenu.visible}
         position={assistantContextMenu.position}
         onClose={assistantContextMenu.hideMenu}
+        preserveSelection
       />
 
       {/* Resize Handle - positioned based on panel position */}

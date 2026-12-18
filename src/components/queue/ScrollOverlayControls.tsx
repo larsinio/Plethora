@@ -37,6 +37,7 @@ import type { QueueOrderingMode } from "../../types/queue";
 interface ScrollOverlayControlsProps {
   showControls: boolean;
   showRatingControls?: boolean;
+  readingDockLift?: number;
   currentIndex: number;
   totalItems: number;
   sessionOffset?: number;
@@ -52,6 +53,7 @@ interface ScrollOverlayControlsProps {
   isEpub?: boolean;
   /** When true, use compact mobile top-bar navigation. */
   isMobile?: boolean;
+  mobileRatingFooter?: HTMLDivElement | null;
   ratingOrbsPosition?: "left" | "right" | "top" | "bottom";
   onUpdateRatingOrbsPosition?: (position: "left" | "right" | "top" | "bottom") => void;
   onExit: () => void;
@@ -185,6 +187,8 @@ export const ScrollOverlayControls = React.memo(function ScrollOverlayControls({
   helpText,
   isEpub: _isEpub = false,
   isMobile = false,
+  mobileRatingFooter,
+  readingDockLift = 0,
   ratingOrbsPosition = "right",
   onUpdateRatingOrbsPosition,
   onExit,
@@ -225,7 +229,7 @@ export const ScrollOverlayControls = React.memo(function ScrollOverlayControls({
   const overlayRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const footerRef = useRef<HTMLDivElement>(null);
-  useRatingDockBounds(overlayRef, headerRef, footerRef, bottomGeometry, showControls && showRatingControls);
+  useRatingDockBounds(overlayRef, headerRef, footerRef, bottomGeometry, showControls && showRatingControls, mobileRatingFooter);
   const isTouchDevice = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
   
   // Dragging and Snapping Logic for Rating Orbs
@@ -527,7 +531,7 @@ export const ScrollOverlayControls = React.memo(function ScrollOverlayControls({
 
       {/* Bottom Navigation (desktop/PWA layout — vertical carets) */}
       {!isMobile && (
-        <div ref={footerRef} className={cn("absolute left-1/2 -translate-x-1/2 flex flex-col gap-2 pointer-events-auto", isTouchDevice ? "bottom-[calc(24px+env(safe-area-inset-bottom,0px))]" : "bottom-6")}>
+        <div ref={footerRef} style={readingDockLift > 0 ? { bottom: readingDockLift + 8 } : undefined} className={cn("absolute left-1/2 -translate-x-1/2 flex flex-col gap-2 pointer-events-auto", isTouchDevice ? "bottom-[calc(24px+env(safe-area-inset-bottom,0px))]" : "bottom-6")}>
           <button onClick={onGoToPrevious} disabled={currentIndex === 0} className={cn("p-3 rounded-full bg-black/40 backdrop-blur-sm hover:bg-black/60 transition-all shadow-lg", currentIndex === 0 && "opacity-30 cursor-not-allowed")} title={labels?.previousDocument ?? "Previous"}>
             <CaretUp className="w-6 h-6 text-white" />
           </button>
@@ -578,7 +582,7 @@ export const ScrollOverlayControls = React.memo(function ScrollOverlayControls({
 
       {/* Help Text (auto-hides after a few seconds; see showHint) */}
       {helpText && showHint && (
-        <div className={cn("absolute left-1/2 -translate-x-1/2 text-white text-xs bg-black/40 backdrop-blur-sm px-3 py-1 rounded-lg pointer-events-none transition-opacity duration-500", isMobile ? "bottom-[calc(126px+env(safe-area-inset-bottom,0px))]" : isTouchDevice ? "bottom-[calc(80px+env(safe-area-inset-bottom,0px))]" : "bottom-20")}>
+        <div style={readingDockLift > 0 ? { bottom: readingDockLift + 115 } : undefined} className={cn("absolute left-1/2 -translate-x-1/2 text-white text-xs bg-black/40 backdrop-blur-sm px-3 py-1 rounded-lg pointer-events-none transition-opacity duration-500", isMobile ? "bottom-[calc(126px+env(safe-area-inset-bottom,0px))]" : isTouchDevice ? "bottom-[calc(80px+env(safe-area-inset-bottom,0px))]" : "bottom-20")}>
           {helpText}
         </div>
       )}

@@ -16,7 +16,7 @@ import {
   ArenaReviewProvenance,
   ArenaGradePreview,
 } from "../api/review";
-import { getLearningItems } from "../api/learning-items";
+import { getLearningItem, getLearningItems } from "../api/learning-items";
 import { useCollectionStore } from "./collectionStore";
 import { useSettingsStore } from "./settingsStore";
 import { useStudyDeckStore } from "./studyDeckStore";
@@ -34,6 +34,15 @@ import {
   reconcileItemRating,
   type SessionState,
 } from "../lib/sessionTransition";
+import {
+  canonicalLearningItemId,
+  filterStaleDueLearningItems,
+  getReviewSyncRevision,
+  isLearningItemEligibleForDueQueue,
+  reconcileReviewUndo,
+  reconcileScheduledReview,
+  type SyncableLearningItem,
+} from "../lib/reviewSync";
 
 interface StoredReviewSession {
   reviewedIds: string[];
@@ -108,7 +117,16 @@ export interface LastReviewOutcome {
   dueDate: string;
 }
 
+export interface GuidedReviewBatch {
+  key: string;
+  canInteract: () => boolean;
+  canPresentNext: () => boolean;
+  onRating: (cardId: string, committed: boolean) => void;
+  reviewedCardIds: readonly string[];
+}
+
 interface ReviewState {
+  guidedBatch: GuidedReviewBatch | null;
   // Data
   queue: ReviewSessionItem[];
   currentIndex: number;
@@ -171,7 +189,7 @@ interface ReviewState {
   }>;
 
   // Actions
-  loadQueue: () => Promise<void>;
+  loadQueue: (guidedBatchKey?: string) => Promise<void>;
   loadStreak: () => Promise<void>;
   showAnswer: () => void;
   hideAnswer: () => void;
@@ -189,7 +207,9 @@ interface ReviewState {
   /** Replace the in-flight card (and its queue entry) after an edit, without
    * reloading the queue or touching any other session state. */
   patchCurrentCard: (updated: ReviewSessionItem) => void;
+  patchCardTags: (itemId: string, tags: string[]) => void;
   removeItemFromSession: (itemId: string) => void;
+  reconcileExternalReview: (updatedItem: SyncableLearningItem, nowMs?: number) => void;
   resetSession: () => void;
   startReviewAtItem: (itemId: string) => Promise<void>;
   startReviewWithQueue: (itemIds: string[]) => Promise<void>;
@@ -252,6 +272,7 @@ const newArenaCommitId = (): string => {
 
 export const useReviewStore = create<ReviewState>((set, get) => ({
   // Initial State
+  guidedBatch: null,
   queue: [],
   currentIndex: 0,
   currentCard: null,
@@ -286,12 +307,16 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   // Actions
   setReviewTabMode: (mode) => set({ reviewTabMode: mode }),
   setSelectedDeckId: (deckId) => set({ selectedDeckId: deckId }),
-  loadQueue: async () => {
+  loadQueue: async (guidedBatchKey) => {
+    const batch = get().guidedBatch;
+    if (batch && batch.key !== guidedBatchKey) return;
     const nextGen = (get().generation || 0) + 1;
     set({ isLoading: true, error: null, generation: nextGen });
     try {
       const collectionId = useCollectionStore.getState().activeCollectionId;
-      const items = await getDueItems(collectionId);
+      const syncRevisionAtStart = getReviewSyncRevision();
+      const rawItems = await getDueItems(collectionId);
+      const items = filterStaleDueLearningItems(rawItems, syncRevisionAtStart);
 
       // Collection filtering is handled by the backend (collection_id on items).
       // The review session is flashcards / learning items only — reading items
@@ -310,7 +335,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
       if (get().generation !== nextGen) return;
 
       const storedSession = loadStoredSession();
-      const reviewedIds = new Set(storedSession?.reviewedIds ?? []);
+      const reviewedIds = new Set(batch?.reviewedCardIds ?? storedSession?.reviewedIds ?? []);
       const removedIds = get().removedIds ?? new Set<string>();
 
       // Apply committed deletion barrier (R06) & reviewed exclusion
@@ -403,6 +428,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
 
   showAnswer: () => {
     const state = get();
+    if (state.guidedBatch && !state.guidedBatch.canInteract()) return;
     if (!state.isAnswerShown && state.currentCard) {
       const interactionId = `review:${state.sessionId || "session"}:${state.currentCard.id}:${state.reviewsCompleted}:reveal`;
       emitInteractionFeedback("review.answer-revealed", {}, {
@@ -422,7 +448,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   submitRating: async (rating: ReviewRating, grade?: number, arenaSelection?: ArenaSelection) => {
     const state = get();
     const { currentCard, reviewMode } = state;
-    if (!currentCard || state.isSubmitting) return;
+    if (!currentCard || state.isSubmitting || (state.guidedBatch && !state.guidedBatch.canInteract())) return;
 
     const token = cardMutationCoordinator.acquireMutationToken(currentCard.id, "rate");
     if (!token) return;
@@ -595,7 +621,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
 
       let nextCurrentCard: ReviewSessionItem | null = null;
       let nextIndex = 0;
-      if (remainingQueue.length > 0) {
+      if (remainingQueue.length > 0 && (state.guidedBatch?.canPresentNext() ?? true)) {
         if (ratingReconciled.nextCurrentId) {
           const match = remainingQueue.find((it) => it.id === ratingReconciled.nextCurrentId);
           if (match) {
@@ -611,6 +637,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
         }
       }
 
+      if (updatedLearningItem) state.guidedBatch?.onRating(currentCard.id, true);
       lastUndoSnapshot = snapshot;
       set((latest) => ({
         queue: remainingQueue,
@@ -647,6 +674,24 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
         ],
       }));
 
+      if (remainingQueue.length === 0) {
+        clearStoredSession();
+      } else {
+        saveStoredSession({
+          reviewedIds: Array.from(reviewedIds),
+          sessionId: state.sessionId,
+          updatedAt: Date.now(),
+        });
+        setTimeout(() => void get().loadPreviewIntervals(), 100);
+      }
+
+      if (reviewMode === "normal" && updatedLearningItem) {
+        reconcileScheduledReview(updatedLearningItem, {
+          source: "reviewStore",
+          buryExtractId: learningCard.extract_id ?? null,
+        });
+      }
+
       // Resolve one outcome at the successful commit owner, never from result mounts.
       const interactionId = createFeedbackInteractionId();
       const context = { interactionId, sessionId: state.sessionId || undefined, origin: "user" as const };
@@ -670,16 +715,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
       }
 
 
-      if (remainingQueue.length === 0) {
-        clearStoredSession();
-      } else {
-        saveStoredSession({
-          reviewedIds: Array.from(reviewedIds),
-          sessionId: state.sessionId,
-          updatedAt: Date.now(),
-        });
-        setTimeout(() => void get().loadPreviewIntervals(), 100);
-      }
+
     } catch (error) {
       token.rollback(error instanceof Error ? error : new Error(String(error)));
       emitInteractionFeedback("action.failed", {}, { interactionId: createFeedbackInteractionId(), origin: "user" });
@@ -788,7 +824,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   },
 
   loadPreviewIntervals: async () => {
-    const { currentCard } = get();
+    const { currentCard, generation } = get();
     if (!currentCard) return;
 
     try {
@@ -798,6 +834,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
         settings.learning.algorithm,
         settings.learning.precisionPureKernel
       );
+      if (get().generation !== generation || get().currentCard?.id !== currentCard.id) return;
       const pending = get().pendingArenaReview;
       set({
         previewIntervals: intervals,
@@ -829,7 +866,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   },
 
   nextCard: () => {
-    if (get().pendingArenaReview) return;
+    if (get().pendingArenaReview || (get().guidedBatch && !get().guidedBatch?.canInteract())) return;
     const { queue, currentIndex } = get();
     const nextIndex = currentIndex + 1;
 
@@ -864,7 +901,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   },
 
   goToIndex: (index: number) => {
-    if (get().pendingArenaReview) return;
+    if (get().pendingArenaReview || (get().guidedBatch && !get().guidedBatch?.canInteract())) return;
     const { queue } = get();
     if (queue.length === 0) {
       set({
@@ -932,13 +969,13 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
     set({
       queue: result.nextItems,
       currentIndex: result.nextIndex,
-      currentCard: result.nextCurrentId
+      currentCard: result.nextCurrentId && (state.guidedBatch?.canPresentNext() ?? true)
         ? result.nextItems.find((item) => item.id === result.nextCurrentId) ?? null
         : null,
       removedIds: result.removedIds,
       revealRevision: result.revealRevision,
       isAnswerShown: false,
-      isSubmitting: false,
+      isSubmitting: state.guidedBatch ? state.isSubmitting : false,
       previewIntervals: null,
       pendingReviewMetadata: null,
       pendingArenaReview: null,
@@ -954,7 +991,20 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
     }
   },
 
+  patchCardTags: (itemId: string, tags: string[]) => {
+    set((state) => ({
+      currentCard:
+        state.currentCard?.id === itemId
+          ? { ...state.currentCard, tags }
+          : state.currentCard,
+      queue: state.queue.map((item) =>
+        item.id === itemId ? { ...item, tags } : item
+      ),
+    }));
+  },
+
   resetSession: () => {
+    if (get().guidedBatch) return;
     lastUndoSnapshot = null;
     set({
       queue: [],
@@ -990,12 +1040,33 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   },
 
   startReviewAtItem: async (itemId: string) => {
+    if (get().guidedBatch) return;
     await get().loadQueue();
     const { queue } = get();
-    const index = queue.findIndex((item) => item.id === itemId);
-    if (index === -1) return;
-    const nextItem = queue[index];
+    let index = queue.findIndex((item) => item.id === itemId);
+    let nextQueue = queue;
+    let nextItem: ReviewSessionItem | null = index >= 0 ? queue[index] : null;
+
+    if (!nextItem) {
+      // Target item may be future-scheduled (e.g., opened from Schedule View) or outside the due slice.
+      // Never silently fall back to queue[0] (the wrong card); fetch the exact item instead.
+      const fetched = await getLearningItem(itemId);
+      if (!fetched) {
+        set({
+          currentCard: null,
+          currentIndex: 0,
+          error: "The selected review card is no longer available.",
+        });
+        return;
+      }
+      const fetchedAsSession = fetched as unknown as ReviewSessionItem;
+      nextQueue = [fetchedAsSession, ...queue.filter((item) => item.id !== itemId)];
+      index = 0;
+      nextItem = fetchedAsSession;
+    }
+
     set({
+      queue: nextQueue,
       currentIndex: index,
       currentCard: nextItem,
       isAnswerShown: false,
@@ -1003,6 +1074,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
       previewIntervals: null,
       reviewPhase: "question",
       pendingArenaReview: null,
+      error: null,
       sessionStartTime: Date.now(),
       sessionStartedAt: get().sessionStartedAt || Date.now(),
     });
@@ -1012,6 +1084,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   },
 
   startReviewWithQueue: async (itemIds: string[]) => {
+    if (get().guidedBatch) return;
     const orderedIds = Array.from(
       new Set(itemIds.map((itemId) => itemId.trim()).filter(Boolean))
     );
@@ -1082,6 +1155,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   },
 
   studyDocumentCards: async (documentId: string) => {
+    if (get().guidedBatch) return;
     set({ isLoading: true, error: null });
     try {
       const cards = await getLearningItems(documentId);
@@ -1127,6 +1201,7 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
   },
 
   setReviewMode: (mode) => {
+    if (get().guidedBatch) return;
     set({ reviewMode: mode });
   },
 
@@ -1134,13 +1209,73 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
     set({ pendingReviewMetadata: metadata });
   },
 
+  reconcileExternalReview: (updatedItem, nowMs) => {
+    const state = get();
+    const canonicalId = canonicalLearningItemId(updatedItem.id);
+    const hasCardInQueue = state.queue.some(
+      (item) => canonicalLearningItemId(item.id) === canonicalId
+    );
+    const isCurrent =
+      state.currentCard !== null &&
+      canonicalLearningItemId(state.currentCard.id) === canonicalId;
+
+    if (!hasCardInQueue && !isCurrent) {
+      return;
+    }
+
+    const eligible = isLearningItemEligibleForDueQueue(updatedItem, nowMs);
+    if (eligible) {
+      const nextQueue = state.queue.map((item) =>
+        canonicalLearningItemId(item.id) === canonicalId
+          ? ({ ...item, ...updatedItem } as unknown as ReviewSessionItem)
+          : item
+      );
+      const nextCurrent = isCurrent
+        ? ({ ...state.currentCard, ...updatedItem } as unknown as ReviewSessionItem)
+        : state.currentCard;
+      set({
+        queue: nextQueue,
+        currentCard: nextCurrent,
+      });
+      return;
+    }
+
+    const targetId =
+      state.queue.find((item) => canonicalLearningItemId(item.id) === canonicalId)?.id ??
+      canonicalId;
+    const sessionState: SessionState<ReviewSessionItem> = {
+      items: state.queue,
+      currentId: state.currentCard?.id ?? null,
+      reviewedIds: new Set<string>(),
+      removedIds: state.removedIds ?? new Set<string>(),
+      revealRevision: state.revealRevision ?? 0,
+      generation: state.generation ?? 1,
+    };
+    const reconciled = reconcileItemRemoval(sessionState, targetId);
+    const nextCurrentCard = reconciled.nextCurrentId && (state.guidedBatch?.canPresentNext() ?? true)
+      ? reconciled.nextItems.find((item) => item.id === reconciled.nextCurrentId) ?? null
+      : null;
+
+    set({
+      queue: reconciled.nextItems,
+      currentIndex: reconciled.nextIndex,
+      currentCard: nextCurrentCard,
+      revealRevision: reconciled.revealRevision,
+      isAnswerShown: isCurrent ? false : state.isAnswerShown,
+      previewIntervals: isCurrent ? null : state.previewIntervals,
+    });
+  },
+
   undoLastReview: async () => {
     const snapshot = lastUndoSnapshot;
-    if (!snapshot) return;
+    const batch = get().guidedBatch;
+    if (!snapshot || get().isSubmitting || (batch && !batch.canInteract())) return;
+    if (batch) set({ isSubmitting: true });
 
     try {
+      let restoredItem: LearningItem | null = null;
       if (snapshot.learningItemState) {
-        await restoreLearningItemState(snapshot.learningItemState.itemId, {
+        restoredItem = await restoreLearningItemState(snapshot.learningItemState.itemId, {
           dueDate: snapshot.learningItemState.dueDate,
           interval: snapshot.learningItemState.interval,
           easeFactor: snapshot.learningItemState.easeFactor,
@@ -1178,17 +1313,39 @@ export const useReviewStore = create<ReviewState>((set, get) => ({
         lastReviewOutcome: null,
       });
 
+      if (restoredId) batch?.onRating(restoredId, false);
       saveStoredSession({
         reviewedIds: snapshot.reviewedIdsBefore,
         sessionId: get().sessionId,
         updatedAt: Date.now(),
       });
 
+      if (snapshot.learningItemState) {
+        const fallbackItem: LearningItem = restoredItem ?? {
+          ...(snapshot.currentCard as LearningItem),
+          id: snapshot.learningItemState.itemId,
+          due_date: snapshot.learningItemState.dueDate,
+          interval: snapshot.learningItemState.interval,
+          ease_factor: snapshot.learningItemState.easeFactor,
+          last_review_date: snapshot.learningItemState.lastReviewDate,
+          review_count: snapshot.learningItemState.reviewCount,
+          lapses: snapshot.learningItemState.lapses,
+          state: snapshot.learningItemState.state as LearningItem["state"],
+          memory_state: snapshot.learningItemState.memoryState ?? undefined,
+          difficulty: snapshot.learningItemState.difficulty,
+          algorithm_type: snapshot.learningItemState.algorithmType,
+          algorithm_state: snapshot.learningItemState.algorithmState,
+        };
+        reconcileReviewUndo(fallbackItem, { source: "reviewStore" });
+      }
+
       lastUndoSnapshot = null;
     } catch (error) {
       set({
         lastUndoError: error instanceof Error ? error.message : "Failed to undo review",
       });
+    } finally {
+      if (batch && get().guidedBatch === batch) set({ isSubmitting: false });
     }
   },
 }));

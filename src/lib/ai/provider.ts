@@ -8,7 +8,6 @@
  * the user is told the fallback happened.
  */
 
-import { useLLMProvidersStore } from "../../stores/llmProvidersStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { providerAllowsKeylessAccess } from "../../utils/llmProviderUtils";
 import { ToastType, useToastStore } from "../../components/common/Toast";
@@ -34,13 +33,7 @@ export type AiPath = "ondevice" | "cloud" | "none";
  * endpoint).
  */
 export function hasCloudProvider(): boolean {
-  return useLLMProvidersStore
-    .getState()
-    .providers.some(
-      (p) =>
-        p.enabled &&
-        ((p.apiKey ?? "").trim().length > 0 || providerAllowsKeylessAccess(p.provider, p.baseUrl))
-    );
+  return Boolean(getActiveCloudConfig());
 }
 
 /** Whether the user wants on-device inference when it is available. */
@@ -186,6 +179,7 @@ export async function runAiAction<T>(
     const disclosed = await ensureCloudAiDisclosure({
       featureClass: "ai_actions",
       provider: config?.provider ?? "cloud",
+      baseUrl: config?.baseUrl, model: config?.model,
       isLocal,
     });
     if (!disclosed) {
@@ -226,6 +220,11 @@ export async function runAiAction<T>(
       });
       throw typed;
     }
+
+    const fallback = getActiveCloudConfig();
+    if (!fallback || !await ensureCloudAiDisclosure({
+      featureClass: "ai_actions", provider: fallback.provider, model: fallback.model, baseUrl: fallback.baseUrl,
+    })) throw typed;
 
     useToastStore.getState().addToast({
       type: ToastType.Info,

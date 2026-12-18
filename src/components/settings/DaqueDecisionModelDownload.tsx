@@ -1,6 +1,7 @@
 import React from "react";
-import { Cpu, DownloadSimple, HardDrive, Trash } from "@phosphor-icons/react";
+import { Cpu, DownloadSimple, HardDrive, Play, Stop, Trash } from "@phosphor-icons/react";
 import { useI18n } from "../../lib/i18n";
+import { useLayaServerStatus } from "../../hooks/useLayaServerStatus";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useHfModelStore } from "../../stores/useHfModelStore";
 import { cn } from "../../utils";
@@ -41,6 +42,7 @@ export const DaqueDecisionModelDownload = React.memo(function DaqueDecisionModel
 }) {
   const { t } = useI18n();
   const decisionEngine = useSettingsStore((s) => s.settings.daqe.decisionEngine);
+  const autoStartLaya = useSettingsStore((s) => s.settings.daqe.autoStartLaya ?? false);
   const updateSettingsCategory = useSettingsStore((s) => s.updateSettingsCategory);
 
   const installedModels = useHfModelStore((s) => s.installedModels);
@@ -52,14 +54,42 @@ export const DaqueDecisionModelDownload = React.memo(function DaqueDecisionModel
   const install = useHfModelStore((s) => s.install);
   const cancelInstall = useHfModelStore((s) => s.cancelInstall);
   const uninstall = useHfModelStore((s) => s.uninstall);
+  const {
+    status: serverStatus,
+    busy: serverBusy,
+    starting: serverStarting,
+    error: serverError,
+    supported: layaSupported,
+    start: startLaya,
+    stop: stopLaya,
+  } = useLayaServerStatus(providerId === LAYA_PROVIDER_ID);
+
+  React.useEffect(() => {
+    if (
+      providerId === LAYA_PROVIDER_ID ||
+      providerId === LOCAL_DECISION_ENGINE_PROVIDER_ID
+    ) {
+      void fetchInstalled().catch(() => {});
+    }
+  }, [fetchInstalled, providerId]);
 
   const layaInstalls = LAYA_CHECKPOINTS.map((checkpoint) => ({
     checkpoint,
-    record: installedModels.find((model) => isLayaModel(model) && model.repo_id === checkpoint.repoId),
+    record: installedModels.find(
+      (model) =>
+        isLayaModel(model) &&
+        model.repo_id === checkpoint.repoId &&
+        model.artifact_files.some(
+          (file) =>
+            file.path.endsWith(".safetensors") &&
+            file.sha256 === checkpoint.safetensorsSha256,
+        ),
+    ),
   }));
 
   const showFor =
     providerId === LAYA_PROVIDER_ID || providerId === LOCAL_DECISION_ENGINE_PROVIDER_ID;
+  const typedDecisionInstalled = layaInstalls[0]?.record?.installed ?? false;
 
   if (!showFor) return null;
 
@@ -73,12 +103,80 @@ export const DaqueDecisionModelDownload = React.memo(function DaqueDecisionModel
         </div>
       </div>
 
+      {providerId === LAYA_PROVIDER_ID && layaSupported ? (
+        <div className="space-y-1.5 rounded border border-border p-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-xs font-medium">
+                {serverStatus?.running
+                  ? t("daqeDownload.layaRunning", { endpoint: serverStatus.endpoint })
+                  : serverStatus?.phase === "preparing-model"
+                    ? t("daqeDownload.layaPreparing")
+                    : serverStatus?.phase === "installing-runtime"
+                      ? t("daqeDownload.layaInstalling")
+                      : serverStatus?.phase === "starting"
+                        ? t("daqeDownload.layaLoading")
+                        : t("daqeDownload.layaServerTitle")}
+              </p>
+              {!typedDecisionInstalled && !serverStatus?.running ? (
+                <p className="mt-0.5 text-xs opacity-60">{t("daqeDownload.layaDownloadFirst")}</p>
+              ) : null}
+            </div>
+            {serverStatus?.running ? (
+              serverStatus.managed ? (
+                <button
+                  type="button"
+                  onClick={() => void stopLaya()}
+                  disabled={serverBusy}
+                  className="flex shrink-0 items-center gap-1 rounded border border-border px-2 py-1 text-xs hover:bg-muted/50 disabled:opacity-50"
+                >
+                  <Stop size={11} aria-hidden />
+                  {t("daqeDownload.stopLaya")}
+                </button>
+              ) : null
+            ) : (
+              <button
+                type="button"
+                onClick={() => void startLaya({ selectProvider: true })}
+                disabled={!typedDecisionInstalled || serverStarting}
+                className="flex shrink-0 items-center gap-1 rounded border border-border px-2 py-1 text-xs hover:bg-muted/50 disabled:opacity-50"
+              >
+                <Play size={11} aria-hidden />
+                {serverStarting ? t("daqeDownload.layaStarting") : t("daqeDownload.startLaya")}
+              </button>
+            )}
+          </div>
+          {serverError || (serverStatus?.phase === "error" ? serverStatus.detail : null) ? (
+            <p className="text-xs text-red-600 dark:text-red-400">
+              {serverError ?? serverStatus?.detail}
+            </p>
+          ) : null}
+          <label className="flex items-start gap-2 pt-1 text-[11px] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoStartLaya}
+              onChange={(e) =>
+                updateSettingsCategory("daqe", { autoStartLaya: e.target.checked })
+              }
+              className="mt-0.5 accent-primary"
+            />
+            <span>
+              <span className="font-medium">{t("daqeDownload.autoStartLaya")}</span>
+              <span className="block text-[10px] opacity-65">
+                {t("daqeDownload.autoStartLayaDesc")}
+              </span>
+            </span>
+          </label>
+          <p className="text-xs opacity-60">{t("daqeDownload.layaServerNote")}</p>
+        </div>
+      ) : null}
+
       {layaInstalls.map(({ checkpoint, record }) => {
         const installId = layaInstallId(checkpoint);
         const pct = progress[installId]?.percent ?? 0;
         const busy = installing[installId];
         return (
-          <div key={checkpoint.runtime} className="space-y-1.5 rounded border border-border p-2">
+          <div key={checkpoint.repoId} className="space-y-1.5 rounded border border-border p-2">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
@@ -113,7 +211,7 @@ export const DaqueDecisionModelDownload = React.memo(function DaqueDecisionModel
                           decisionModelProviderId: LAYA_PROVIDER_ID,
                           decisionEngine: {
                             baseUrl: decisionEngine?.baseUrl || "http://127.0.0.1:8000",
-                            model: checkpoint.repoId,
+                            model: "",
                           },
                         });
                       }}
@@ -123,7 +221,7 @@ export const DaqueDecisionModelDownload = React.memo(function DaqueDecisionModel
                     </button>
                     <button
                       type="button"
-                      onClick={() => void uninstall(installId)}
+                      onClick={() => void uninstall(record.id)}
                       className="rounded border border-border p-1 hover:bg-muted/50"
                       title={t("daqeDownload.remove")}
                       aria-label={t("daqeDownload.remove")}
@@ -180,7 +278,6 @@ export const DaqueDecisionModelDownload = React.memo(function DaqueDecisionModel
         );
       })}
 
-      <p className="text-[10px] opacity-60">{t("daqeDownload.serverNote")}</p>
     </section>
   );
 });

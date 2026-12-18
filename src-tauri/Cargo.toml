@@ -1,6 +1,6 @@
 [package]
 name = "plethora-tauri"
-version = "3.9.0"
+version = "3.16.0"
 description = "Plethora - Incremental Reading and Spaced Repetition"
 authors = ["Plethora Team"]
 edition = "2021"
@@ -11,6 +11,7 @@ name = "plethora_tauri_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+serde_json = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
@@ -34,8 +35,6 @@ tauri-plugin-dialog = "2.7"
 tauri-plugin-fs = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-notification = "2"
-tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
 # OS info plugin — used by the frontend to detect native mobile builds
 # (platform() returns "android"/"ios"/"macos"/...) so the mobile UI shell
 # renders inside the Android/iOS Tauri webview. Compiles for all targets,
@@ -69,6 +68,8 @@ plethora-storekit = { path = "plugins/plethora-storekit" }
 # platform_unsupported. Server-side acknowledgement is authoritative.
 # See plugins/plethora-playbilling/.
 plethora-playbilling = { path = "plugins/plethora-playbilling" }
+plethora-healthkit = { optional = true, path = "plugins/plethora-healthkit" }
+plethora-healthconnect = { path = "plugins/plethora-healthconnect" }
 # In-repo mobile plugin for on-device TTS on Android via sherpa-onnx
 # (KittenTTS Micro / Kokoro-82M). The Rust side is a thin shim that registers
 # the Android plugin; the Kotlin side owns inference, AudioTrack playback, audio
@@ -156,6 +157,7 @@ pulldown-cmark = "0.11"
 # `__rustls-ring`) and install it as the default at startup — see run() in
 # lib.rs. `aws_lc_rs` does not build for android/ios in this toolchain.
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+ring = "0.17"
 lazy_static = "1.4"
 url = "2.5"
 urlencoding = "2.1"
@@ -164,6 +166,7 @@ once_cell = "1.19"
 
 # Encryption
 sha2 = "0.10"
+sha1 = "0.10"
 hex = "0.4"
 aes-gcm = "0.10"
 hkdf = "0.12"
@@ -195,6 +198,7 @@ lofty = "0.24"
 walkdir = "2"
 regex = "1"
 zip = "0.6"
+tar = "0.4.46"
 quick-xml = "0.37"
 rusqlite = { version = "0.31", features = ["bundled", "backup"] }
 image = "0.24"
@@ -222,6 +226,8 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 
 # Encrypted fallback key derivation
 pbkdf2 = "0.12"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+resvg = "0.51.0"
 
 # Desktop-only dependencies.
 # The crates below have no Android/iOS backend and fail to compile for those
@@ -234,6 +240,8 @@ pbkdf2 = "0.12"
 # and src/screenshot.rs), and the `screenshot` cargo feature is a no-op there
 # because `xcap` is absent from the dependency graph on those targets.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
 # Must register before other plugins. Forwards argv from second instances to the
 # running process (see src/external_open.rs).
 tauri-plugin-single-instance = "2"
@@ -256,6 +264,9 @@ tauri-plugin-window-state = "2"
 # set the Dock icon for unbundled (tauri dev) runs, where macOS never applies
 # the .app bundle's icns.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Cactus uses RTLD_NODELETE to preserve native process-exit callbacks.
+libc = "0.2"
+webkit2gtk = "2"
 # Already in Cargo.lock (5.19.0); used by audio_lifecycle.rs to observe login1
 # PrepareForSleep and BlueZ audio sink disconnects over the system D-Bus.
 zbus = "5"
@@ -268,7 +279,14 @@ objc2-foundation = { version = "0.3", features = ["NSData"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_Com"] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+plethora-backup-exclusion = { path = "plugins/plethora-backup-exclusion" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+plethora-credential-vault = { path = "plugins/plethora-credential-vault" }
+
 [features]
+native-healthkit = ["dep:plethora-healthkit"]
 startup-bench = []
 # Disable custom-protocol to use http://localhost instead of tauri://
 # This allows YouTube iframe embeds to work properly without Error 153
@@ -314,7 +332,8 @@ opt-level = 0
 
 # NOTE: In some environments we've observed rustc/LLVM crashing (SIGSEGV) when
 # compiling large dependency graphs with full debuginfo/incremental enabled.
-# Disabling both improves build stability for `tauri dev`.
+# Disabling both improves build stability for `tauri dev`. `debug = 0` also
+# omits debug tables entirely, which is leaner than `line-tables-only`.
 [profile.dev]
 debug = 0
 incremental = false

@@ -1,3 +1,4 @@
+import { GuidedSessionSettings } from "./GuidedSessionSettings";
 import { useEffect, useState } from "react";
 import { useI18n } from "../../lib/i18n";
 import { SettingsSearchTarget } from "./search/SettingsSearchNavigation";
@@ -70,6 +71,8 @@ export function LearningSettings() {
           </p>
         </div>
       </div>
+
+      <GuidedSessionSettings />
 
       {/* Algorithm */}
       <div>
@@ -824,61 +827,9 @@ export function LearningSettings() {
             </div>
           </div>
 
-          {/* Topic (document) parameters */}
-          <div>
-            <h4 className="text-sm font-semibold text-foreground mb-2">{t("postpone.topicParams")}</h4>
-            <div className="grid grid-cols-2 gap-3">
-              <NumberSetting
-                label={t("postpone.topicIncrease")}
-                value={settings.learning.postpone.topicIncrease}
-                min={0} max={200}
-                onChange={(v) =>
-                  updateSettings({
-                    learning: { ...settings.learning, postpone: { ...settings.learning.postpone, topicIncrease: v } },
-                  })
-                }
-              />
-              <NumberSetting
-                label={t("postpone.topicMinIncrease")}
-                value={settings.learning.postpone.topicMinIncrease}
-                min={0} max={365}
-                onChange={(v) =>
-                  updateSettings({
-                    learning: { ...settings.learning, postpone: { ...settings.learning.postpone, topicMinIncrease: v } },
-                  })
-                }
-              />
-              <NumberSetting
-                label={t("postpone.topicMaxIncrease")}
-                value={settings.learning.postpone.topicMaxIncrease}
-                min={0} max={365}
-                onChange={(v) =>
-                  updateSettings({
-                    learning: { ...settings.learning, postpone: { ...settings.learning.postpone, topicMaxIncrease: v } },
-                  })
-                }
-              />
-              <NumberSetting
-                label={t("postpone.topicCap")}
-                value={settings.learning.postpone.topicCap}
-                min={1} max={36500}
-                onChange={(v) =>
-                  updateSettings({
-                    learning: { ...settings.learning, postpone: { ...settings.learning.postpone, topicCap: v } },
-                  })
-                }
-              />
-              <NumberSetting
-                label={t("postpone.topicFloor")}
-                value={settings.learning.postpone.topicFloor}
-                min={0} max={365}
-                onChange={(v) =>
-                  updateSettings({
-                    learning: { ...settings.learning, postpone: { ...settings.learning.postpone, topicFloor: v } },
-                  })
-                }
-              />
-            </div>
+          {/* Document continuation note (topic postpone parameters retired) */}
+          <div className="rounded-md border border-border/60 bg-muted/30 p-3 text-xs text-muted-foreground">
+            Documents use Reading Continuation dates and Resume → Fair → Priority selection rather than automatic postpone multipliers.
           </div>
 
           {/* Eligibility thresholds */}
@@ -925,38 +876,139 @@ export function LearningSettings() {
                   })
                 }
               />
-              <NumberSetting
-                label={t("postpone.topicPriorityMin")}
-                value={settings.learning.postpone.topicPriorityMin}
-                min={0} max={100}
-                onChange={(v) =>
-                  updateSettings({
-                    learning: { ...settings.learning, postpone: { ...settings.learning.postpone, topicPriorityMin: v } },
-                  })
-                }
-              />
-              <NumberSetting
-                label={t("postpone.topicRepMin")}
-                value={settings.learning.postpone.topicRepMin}
-                min={0} max={365}
-                onChange={(v) =>
-                  updateSettings({
-                    learning: { ...settings.learning, postpone: { ...settings.learning.postpone, topicRepMin: v } },
-                  })
-                }
-              />
-              <NumberSetting
-                label={t("postpone.topicElapsedMin")}
-                value={settings.learning.postpone.topicElapsedMin}
-                min={0} max={365}
-                onChange={(v) =>
-                  updateSettings({
-                    learning: { ...settings.learning, postpone: { ...settings.learning.postpone, topicElapsedMin: v } },
-                  })
-                }
-              />
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Study Mode (Optional AI-Augmented Learning) */}
+      <div className="p-6 bg-card border border-border rounded-lg space-y-4">
+        <SettingsSearchTarget id="learning.studyMode" label="Study Mode">
+          <h3 className="text-lg font-semibold text-foreground">Study Mode (Optional)</h3>
+        </SettingsSearchTarget>
+        <p className="text-sm text-muted-foreground">
+          Optional source-grounded explanations, formative checks, and multimodal study views. Ordinary reading remains the default.
+        </p>
+        <div className="space-y-3">
+          <SettingToggle
+            label="Show Study Mode entry points"
+            description="Display the Read/Study toggle and context menu actions for explicit activation."
+            checked={settings.studyMode?.showEntryPoints ?? true}
+            onChange={(checked) =>
+              updateSettings({
+                studyMode: { ...settings.studyMode, showEntryPoints: checked },
+              })
+            }
+          />
+          <SettingToggle
+            label="Remember last mode per source"
+            description="Restore Study Mode automatically when reopening a source where you previously activated it."
+            checked={settings.studyMode?.rememberModePerSource ?? false}
+            onChange={(checked) =>
+              updateSettings({
+                studyMode: { ...settings.studyMode, rememberModePerSource: checked },
+              })
+            }
+          />
+          <SettingToggle
+            label="Enable optional personalization"
+            description="Include bounded subject-specific learner preferences when generating explanations."
+            checked={settings.studyMode?.enablePersonalization ?? false}
+            onChange={(checked) =>
+              updateSettings({
+                studyMode: { ...settings.studyMode, enablePersonalization: checked },
+              })
+            }
+          />
+          <SettingToggle
+            label="Prefer local-only AI execution"
+            description="Restrict Study Mode generation to on-device or local providers when available."
+            checked={settings.studyMode?.localOnlyPreferred ?? false}
+            onChange={(checked) =>
+              updateSettings({
+                studyMode: { ...settings.studyMode, localOnlyPreferred: checked },
+              })
+            }
+          />
+          <SettingToggle
+            label="Cache verified Study Mode artifacts"
+            description="Reuse source-verified explanations, mind maps, and slides across sessions until the source changes."
+            checked={settings.studyMode?.enableCaching ?? true}
+            onChange={(checked) =>
+              updateSettings({
+                studyMode: { ...settings.studyMode, enableCaching: checked },
+              })
+            }
+          />
+          <SettingToggle
+            label="Opt-in learning efficacy measurement"
+            description="Record local anonymized comprehension and retention metrics to evaluate Study Mode."
+            checked={settings.studyMode?.enableEfficacyMeasurement ?? false}
+            onChange={(checked) =>
+              updateSettings({
+                studyMode: { ...settings.studyMode, enableEfficacyMeasurement: checked },
+              })
+            }
+          />
+        </div>
+      </div>
+
+      {/* Personal Learning Coach & Optional Motivation */}
+      <div className="p-6 bg-card border border-border rounded-lg space-y-4">
+        <SettingsSearchTarget id="learning.coach" label="Personal Learning Coach">
+          <h3 className="text-lg font-semibold text-foreground">Personal Learning Coach</h3>
+        </SettingsSearchTarget>
+        <p className="text-sm text-muted-foreground">
+          Control how proactively the learning coach surfaces study suggestions and whether optional motivation cues are shown.
+        </p>
+        <div className="space-y-4">
+          <SettingsSearchTarget id="learning.coachProactivity" label="Coach proactivity">
+            <div>
+              <label
+                htmlFor="learning-coach-proactivity"
+                className="block text-sm font-medium text-foreground mb-1"
+              >
+                Coach proactivity
+              </label>
+              <select
+                id="learning-coach-proactivity"
+                value={settings.learningCoach?.proactivity ?? "gentle"}
+                onChange={(e) =>
+                  updateSettings({
+                    learningCoach: {
+                      proactivity: e.target.value as "off" | "gentle" | "balanced" | "proactive",
+                      enableOptionalMotivation:
+                        settings.learningCoach?.enableOptionalMotivation ?? false,
+                    },
+                  })
+                }
+                className="w-full px-3 py-2 rounded-md border border-border bg-background text-foreground text-sm"
+              >
+                <option value="off">Off (on-demand only)</option>
+                <option value="gentle">Gentle (subtle daily brief)</option>
+                <option value="balanced">Balanced (session & gap nudges)</option>
+                <option value="proactive">Proactive (active pacing & remediation)</option>
+              </select>
+              <p className="text-xs text-muted-foreground mt-1">
+                Controls how often the coach offers next-step suggestions. Suppressed automatically during isolated exams.
+              </p>
+            </div>
+          </SettingsSearchTarget>
+          <SettingsSearchTarget id="learning.optionalMotivation" label="Optional motivation cues">
+            <SettingToggle
+              label="Optional motivation cues"
+              description="Show low-pressure progress reflections and consistency milestones. Disabled by default."
+              checked={settings.learningCoach?.enableOptionalMotivation ?? false}
+              onChange={(checked) =>
+                updateSettings({
+                  learningCoach: {
+                    proactivity: settings.learningCoach?.proactivity ?? "gentle",
+                    enableOptionalMotivation: checked,
+                  },
+                })
+              }
+            />
+          </SettingsSearchTarget>
         </div>
       </div>
     </div>

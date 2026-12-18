@@ -21,6 +21,7 @@ import {
   Download,
   Gear,
   GraduationCap,
+  MoonStars,
   Headphones,
   House,
   Image,
@@ -32,6 +33,7 @@ import {
   Rss,
   Scissors,
   TextT,
+  Translate,
   X,
 } from "@phosphor-icons/react";
 import { toggleFullscreen, isFullscreen, isFullscreenSupported, isPWA } from "../../lib/pwa";
@@ -58,6 +60,8 @@ import {
   ExtractsTab,
   DocumentQATab,
   StudyPlansTab,
+  LearningInsightsTab,
+  LanguageLearningTab,
 } from "../tabs/TabRegistry";
 import {
   getPlatformCapability,
@@ -262,6 +266,17 @@ export const allNavItems: NavItem[] = [
     capabilityId: "tab_knowledge_sphere",
   },
   {
+    id: "learning-insights",
+    label: "health.learningInsights",
+    icon: MoonStars,
+    tabType: "learning-insights",
+    tabTitle: "health.learningInsights",
+    tabIcon: "☾",
+    tabContent: LearningInsightsTab,
+    closable: true,
+    capabilityId: "tab_learning_insights",
+  },
+  {
     id: "study-plans",
     label: "studyPlans.title",
     icon: GraduationCap,
@@ -269,6 +284,16 @@ export const allNavItems: NavItem[] = [
     tabTitle: "studyPlans.title",
     tabIcon: "🎓",
     tabContent: StudyPlansTab,
+    closable: true,
+  },
+  {
+    id: "language-learning",
+    label: "languageLearning.title",
+    icon: Translate,
+    tabType: "language-learning",
+    tabTitle: "languageLearning.title",
+    tabIcon: "🗣️",
+    tabContent: LanguageLearningTab,
     closable: true,
   },
 ];

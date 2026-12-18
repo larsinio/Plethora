@@ -11,11 +11,11 @@
  * ## Why a fixed checkpoint list rather than a repo input
  *
  * `src-tauri/src/models/hf/security.md` fails closed on artifacts whose integrity
- * is not pinned: ONNX is parsed by a bundled runtime, so an unverified download
- * is untrusted input to an interpreter. A free-text Hugging Face id would let a
- * user route around that gate by typing any repository. The list below is the
- * set that ships with a pinned digest; the installer re-verifies before install
- * either way, but the list means nobody *has* to discover a repo by hand.
+ * is not pinned. A free-text Hugging Face id would let a user route around that
+ * gate by typing any repository. The list below pins each Hugging Face commit,
+ * weight digest, and tokenizer digest; the installer re-verifies those files.
+ * The DAQE checkpoint also has fixed hashes for the config files its local
+ * server needs.
  *
  * The install path is the repository's existing one — the same
  * `useHfModelStore.install` that installs speech models, with the same resume,
@@ -30,6 +30,12 @@ export interface LayaCheckpoint {
   runtime: HfRuntime;
   /** Hugging Face repo, `org/name`. */
   repoId: string;
+  /** Pinned Hugging Face commit SHA verified against upstream. */
+  revision: string;
+  /** Published SHA-256 of the primary model.safetensors weight file. */
+  safetensorsSha256: string;
+  /** SHA-256 of tokenizer/tokenizer.json at the pinned revision. */
+  tokenizerSha256: string;
   /** What this checkpoint is for, for the picker. */
   noteKey?: string;
   /** Only a hint for the size line; the installer's real total wins. */
@@ -37,39 +43,48 @@ export interface LayaCheckpoint {
 }
 
 /**
- * Laya checkpoints, smallest first.
+ * Laya checkpoints, ordered with the typed-decision default first.
  *
- * `laya` and `laya-multilingual` are the base checkpoints; `laya-typed-decision`
- * is the one fine-tuned for the typed-decision protocol DAQE speaks, so it is the
- * default a reader should reach for.
+ * `laya` and `laya-multilingual` are the base checkpoints;
+ * `laya-typed-decisions` is fine-tuned for the typed-decision System One
+ * protocol DAQE speaks, so it is the default a reader should reach for.
  */
 export const LAYA_CHECKPOINTS: readonly LayaCheckpoint[] = [
   {
     runtime: "laya-decision",
-    repoId: "convaiinnovations/laya-typed-decision",
+    repoId: "convaiinnovations/laya-typed-decisions",
+    revision: "3903ff997712bd73ccb2dc879262dac8f0d443bb",
+    safetensorsSha256: "4fa56de72383a9d3efa9cfa78955733c81b9fc8067a587ca4beb82c78107a24e",
+    tokenizerSha256: "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30",
     noteKey: "daqeDownload.typedDecision",
-    approxBytes: 808_000_000,
+    approxBytes: 842_609_220,
   },
   {
     runtime: "laya-decision",
     repoId: "convaiinnovations/laya-multilingual",
+    revision: "7888aeecb5e80bfde9952292c18de28e974eabc4",
+    safetensorsSha256: "9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204",
+    tokenizerSha256: "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
     noteKey: "daqeDownload.multilingual",
-    approxBytes: 647_000_000,
+    approxBytes: 643_835_514,
   },
   {
     runtime: "laya-decision",
     repoId: "convaiinnovations/laya",
+    revision: "fd4f9dbcf4fde222fd43174bdd4c3b08b789e4e1",
+    safetensorsSha256: "891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c",
+    tokenizerSha256: "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30",
     noteKey: "daqeDownload.english",
-    approxBytes: 808_000_000,
+    approxBytes: 842_609_210,
   },
 ] as const;
 
 /** The checkpoint a reader should get by default. */
 export const DEFAULT_LAYA_CHECKPOINT = LAYA_CHECKPOINTS[0];
 
-/** The id the installer's progress events are keyed by for a checkpoint. */
+/** The id the installer's progress events and registry use for a checkpoint. */
 export function layaInstallId(checkpoint: LayaCheckpoint): string {
-  return `${checkpoint.runtime}:${checkpoint.repoId}`;
+  return `hf:${checkpoint.runtime}:${checkpoint.repoId}@${checkpoint.revision}`;
 }
 
 /** Whether an installed model is a Laya checkpoint. */
@@ -88,11 +103,23 @@ export function isLayaModel(model: Pick<InstalledHfModel, "runtime">): boolean {
  */
 export async function installLayaCheckpoint(input: {
   checkpoint: LayaCheckpoint;
-  install: (repoInput: string, runtime: HfRuntime, artifactKind: string) => Promise<InstalledHfModel>;
+  install: (
+    repoInput: string,
+    runtime: HfRuntime,
+    artifactKind: string,
+    expectedSha256?: string,
+    expectedTokenizerSha256?: string,
+  ) => Promise<InstalledHfModel>;
 }): Promise<InstalledHfModel | null> {
   const { checkpoint, install } = input;
   try {
-    return await install(checkpoint.repoId, checkpoint.runtime, "laya-decision");
+    return await install(
+      `${checkpoint.repoId}#${checkpoint.revision}`,
+      checkpoint.runtime,
+      "laya-decision",
+      checkpoint.safetensorsSha256,
+      checkpoint.tokenizerSha256,
+    );
   } catch {
     // A failed install must not take the settings panel down with it. The store
     // records the error and the UI shows it; returning null says "nothing landed".

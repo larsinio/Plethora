@@ -1,4 +1,5 @@
-import { PinnedCloudProvider, getActiveCloudConfig } from "../../lib/ai/providers/cloudProvider";
+import { isSubscriptionProvider } from "../../utils/llmProviderUtils";
+import { PinnedCloudProvider, getActiveConversationCloudConfig } from "../../lib/ai/providers/cloudProvider";
 import { runAssistantTurn, type AssistantTurnRequest } from "../../lib/ai/assistant/orchestrator";
 import { trimToTokenWindow } from "../../utils/tokenizer";
 import type { Document } from "../../types/document";
@@ -58,13 +59,20 @@ export async function askQaKnowledge(options: {
   loadDocumentText?: (documentId: string) => Promise<string>;
   /** Test seam for provider execution (matches the orchestrator contract). */
   chatExecutor?: AssistantTurnRequest["chatExecutor"];
+  signal?: AbortSignal;
+  onProgress?: AssistantTurnRequest["onProgress"];
+  onPreview?: AssistantTurnRequest["onPreview"];
 }): Promise<Message> {
   const [{ askLibrary }, { resolveLibraryRagComposition }, { resolveEmbeddingConfigForRag }, { useDocumentStore }, { useCollectionStore }, { useSettingsStore }] = await Promise.all([
     import("../../lib/ai/tasks/definitions/libraryTask"), import("../../lib/ai/resolveLibraryRag"),
     import("../../components/assistant/ragConfig"), import("../../stores/documentStore"), import("../../stores/collectionStore"),
     import("../../stores/settingsStore"),
   ]);
-  const [composition, config] = await Promise.all([resolveLibraryRagComposition(), resolveEmbeddingConfigForRag().catch(() => undefined)]);
+  const configured = getActiveConversationCloudConfig();
+  const settings = useSettingsStore.getState().settings;
+  const [resolvedComposition, config] = await Promise.all([resolveLibraryRagComposition(), resolveEmbeddingConfigForRag().catch(() => undefined)]);
+  const composition = configured && isSubscriptionProvider(configured.provider) && !settings.ai.strictLocalOnly
+    ? { ...resolvedComposition, generatorKind: "cloud" as const } : resolvedComposition;
   if (useCollectionStore.getState().activeCollectionId !== options.collectionId) throw new Error("qaWorkspace.collectionChanged");
   const documents = eligibleQaSources(useDocumentStore.getState().documents, options.scope.documentIds,
     options.collectionId, composition.generatorKind === "cloud");
@@ -73,8 +81,6 @@ export async function askQaKnowledge(options: {
   }
   const documentIds = documents.map((doc) => doc.id);
   let libraryResult: AskLibraryResult | undefined;
-  const configured = getActiveCloudConfig();
-  const settings = useSettingsStore.getState().settings;
   const turnScope =
     options.scope.conversationScope ??
     (documentIds.length === 1 ? "document" : "library");
@@ -124,6 +130,9 @@ export async function askQaKnowledge(options: {
   }
 
   const turn = await runAssistantTurn({
+    signal: options.signal,
+    onProgress: options.onProgress,
+    onPreview: options.onPreview,
     scope: turnScope,
     userQuestion: options.question,
     history: options.history,
@@ -153,10 +162,11 @@ export async function askQaKnowledge(options: {
     strictLocalOnly: settings.ai.strictLocalOnly,
     documentsForPrivacyCheck: documents,
     chatExecutor: options.chatExecutor,
-    libraryExecutor: async ({ rewrittenQuery, history, contextBudgetTokens, k }) => {
+    libraryExecutor: async ({ rewrittenQuery, history, contextBudgetTokens, k, signal, onProgress, onAnswerPreview }) => {
       libraryResult = await askLibrary({ query: rewrittenQuery, history, contextBudgetTokens, k, config, composition,
         provider: composition.generatorKind === "cloud" && configured ? new PinnedCloudProvider(configured) : undefined,
         filters: { documentIds }, contextPassage: options.contextPassage,
+        signal, onProgress, onAnswerPreview,
         evidenceScope: turnScope === "document" ? "document" : "library" });
       return libraryResult;
     },

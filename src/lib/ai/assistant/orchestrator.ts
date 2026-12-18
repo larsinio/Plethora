@@ -1,3 +1,8 @@
+import { useLLMProvidersStore } from "../../../stores/llmProvidersStore";
+import { drawWithSubscription, supportsSubscriptionConnection } from "../subscriptionProviders";
+import { useSettingsStore } from "../../../stores/settingsStore";
+import { hasAntigravityDesktop } from "../antigravityDiagrams";
+import { readIllustrationIntent, SUBSCRIPTION_ILLUSTRATION_INSTRUCTION, trySubscriptionIllustration } from "./subscriptionIllustrations";
 import type { FrozenAssistantSource } from "./sourceEnvelope";
 import { CARD_ACTION_TOOLS, isolateCardActionParameters, type ActionEnvelope } from "../../../features/assistant/contextActions/model";
 import { resolveRequestPolicy } from "../../../api/llm/policy";
@@ -14,6 +19,7 @@ import type { VideoSegment } from "./videoContextPlanner";
 
 import {
   chatWithContext,
+  streamChatWithContext,
   type LLMMessage,
   type LLMProvider,
   type LLMResponse,
@@ -28,6 +34,7 @@ import {
   type PrivacySubjectDocument,
 } from "./privacyGate";
 import { resolveDestination } from "./turnPolicy";
+import { AssistantAnswerStreamFilter } from "./answerStreamFilter";
 import {
   type AssistantRequestDiagnostics,
   type AssistantScope,
@@ -42,6 +49,11 @@ import {
   type ToolDefinitionLike,
 } from "./toolCallParser";
 import type { AskLibraryResult } from "../tasks/definitions/libraryTask";
+import type { Citation } from "./conversations/types";
+import type { PdfPageEvidence } from "../../../utils/pdfAssistantEvidence";
+import { verifiedPdfPageCitations } from "./citations";
+
+const PDF_PAGE_EVIDENCE_INSTRUCTION = "Use only the supplied numbered physical PDF page excerpts for claims about the requested pages. Cite their assigned numbers as [N] markers. A truncated excerpt covers only the provided text. Do not infer other pages or sources from the conversation.";
 
 export interface AssistantTurnRequest {
   action?: ActionEnvelope;
@@ -49,6 +61,13 @@ export interface AssistantTurnRequest {
   systemInstruction?: string;
   cloudFallback?: boolean;
   userQuestion: string;
+  /** The untouched, self-contained typed question eligible for an optional external illustration. */
+  subscriptionDiagramQuestion?: string;
+  replyQuote?: string;
+  /** Attempt-scoped cancellation and ephemeral progress/answer preview events. */
+  signal?: AbortSignal;
+  onProgress?: (stage: "sources" | "model" | "tools" | "validation") => void;
+  onPreview?: (text: string) => void;
   history?: ReadonlyArray<ConversationHistoryTurn>;
   rollingSummary?: string;
   sourceType?: "document" | "video" | "web" | "general";
@@ -59,6 +78,7 @@ export interface AssistantTurnRequest {
   previousSourceId?: string;
   previousSourceTitle?: string;
   sourceContent?: string | Uint8Array;
+  pdfPageEvidence?: PdfPageEvidence;
   /**
    * The caller already resolved `sourceContent` (for example, a clicked
    * Assistant answer used as formulation material). It is not a video
@@ -119,6 +139,8 @@ export interface AssistantTurnRequest {
     baseUrl?: string;
     temperature?: number;
     maxTokens?: number;
+    signal?: AbortSignal;
+    onChunk?: (chunk: string) => void;
   }) => Promise<LLMResponse>;
   /** Injectable library RAG executor for `Library` scope (or grounded `Document` RAG). */
   libraryExecutor?: (args: {
@@ -126,8 +148,12 @@ export interface AssistantTurnRequest {
     rewrittenQuery: string;
     history: ReadonlyArray<ConversationHistoryTurn>;
     contextPassage?: string;
+    replyQuote?: string;
     contextBudgetTokens: number;
     k: number;
+    signal?: AbortSignal;
+    onProgress?: (stage: "sources" | "model") => void;
+    onAnswerPreview?: (answer: string) => void;
   }) => Promise<AskLibraryResult>;
 }
 
@@ -137,6 +163,7 @@ export interface AssistantTurnResult {
   rawContent: string;
   toolCalls: ParsedToolCall[];
   citations?: AskLibraryResult["sources"];
+  pdfPageCitations?: Citation[];
   retrievalOnly?: boolean;
   evidenceLevel?: "supported" | "weak" | "none" | "conflicting";
   suggestSwitchToChat?: boolean;
@@ -171,6 +198,12 @@ export function resolveDynamicRagBudget(promptBudgetTokens: number): {
 export async function runAssistantTurn(
   request: AssistantTurnRequest,
 ): Promise<AssistantTurnResult> {
+  const throwIfAborted = () => {
+    if (request.signal?.aborted) {
+      throw Object.assign(new Error("Assistant turn cancelled."), { name: "AbortError", code: "cancelled" });
+    }
+  };
+  throwIfAborted();
   if (request.action) {
     const { target, scope, actionId } = request.action;
     const isWholeDocument = target.kind === 'document';
@@ -179,6 +212,7 @@ export async function runAssistantTurn(
       sourceCoverage: target.coverage,
       explicitSourceContent: !isWholeDocument,
       selectionExcerpt: undefined,
+      replyQuote: undefined,
       sectionFocusLabel: target.locator, history: [], rollingSummary: undefined,
       memoryEnabled: false, memoryContent: undefined, userImages: undefined,
       libraryExecutor: undefined,
@@ -187,6 +221,17 @@ export async function runAssistantTurn(
       isTwentyRules: actionId === 'flashcards',
     };
   }
+  const previewFilter = new AssistantAnswerStreamFilter(request.tools ?? []);
+  let subscriptionQuestion: string | undefined;
+  const showPreview = (text: string) => request.onPreview?.(
+    subscriptionQuestion ? readIllustrationIntent(text, true).answer : text,
+  );
+  const previewChunk = request.onPreview
+    ? (chunk: string) => showPreview(previewFilter.push(chunk))
+    : undefined;
+  const previewSnapshot = request.onPreview
+    ? (text: string) => showPreview(previewFilter.setSnapshot(text))
+    : undefined;
   const normalizedSourceContent =
     typeof request.sourceContent === "string"
       ? request.sourceContent
@@ -194,6 +239,20 @@ export async function runAssistantTurn(
         ? new TextDecoder().decode(request.sourceContent)
         : "";
   request = { ...request, sourceContent: normalizedSourceContent };
+  const pdfPageEvidence = !request.action && request.scope !== "library" &&
+    request.pdfPageEvidence?.documentId === request.sourceId &&
+    request.pdfPageEvidence?.content === normalizedSourceContent
+    ? request.pdfPageEvidence : undefined;
+  if (pdfPageEvidence) {
+    request = {
+      ...request,
+      selectionExcerpt: undefined,
+      explicitSourceContent: true,
+      sourceCoverage: "window",
+      sourceChunkCount: pdfPageEvidence.excerpts.length,
+      systemInstruction: [request.systemInstruction, PDF_PAGE_EVIDENCE_INSTRUCTION].filter(Boolean).join("\n\n"),
+    };
+  }
   let hasSourceContent = Boolean(
     normalizedSourceContent.trim() || request.selectionExcerpt?.trim(),
   );
@@ -205,7 +264,7 @@ export async function runAssistantTurn(
     strictLocalOnly: request.strictLocalOnly,
     cloudFallback: request.cloudFallback,
     model: request.model,
-    attachingSourceContent: hasSourceContent || request.scope !== "chat",
+    attachingSourceContent: hasSourceContent || Boolean(request.replyQuote) || request.scope !== "chat",
     // Destination truth: resolve locality from the configured endpoint so a
     // remote custom Ollama/custom endpoint never inherits on-device labels.
     baseUrl: request.baseUrl,
@@ -215,6 +274,7 @@ export async function runAssistantTurn(
       baseUrl: request.baseUrl,
     }),
   });
+  throwIfAborted();
 
   if (!privacy.allowed) {
     throw new Error(privacy.message || "Request blocked by privacy settings.");
@@ -269,7 +329,7 @@ export async function runAssistantTurn(
           context: { type: "video" as const, scope: "document" as const,
             content: `<untrusted_source>\n${text.replace(/<\/untrusted_source/gi, "&lt;/untrusted_source")}\n</untrusted_source>`,
             promptBudgetTokens: policy.promptBudgetTokens, configuredContextTokens: policy.configuredContextTokens },
-          apiKey: request.apiKey, baseUrl: request.baseUrl, maxTokens: maxOutputTokens,
+          apiKey: request.apiKey, baseUrl: request.baseUrl, maxTokens: maxOutputTokens, signal: request.signal,
         };
         const result = request.chatExecutor ? await request.chatExecutor(args)
           : await chatWithContext(args.provider, args.model, args.messages, args.context, args.apiKey, args.baseUrl, 0.2, maxOutputTokens);
@@ -356,6 +416,7 @@ export async function runAssistantTurn(
       (request.scope === "document" && !hasSourceContent));
 
   if (needsRetrievalGrounding && request.libraryExecutor && !wantsToolExecution) {
+    request.onProgress?.("sources");
     const rewrittenQuery = rewriteFollowUpQueryWithHistory(
       request.userQuestion,
       request.history,
@@ -368,9 +429,15 @@ export async function runAssistantTurn(
       rewrittenQuery,
       history: request.history ?? [],
       contextPassage: request.selectionExcerpt,
+      replyQuote: request.replyQuote,
       contextBudgetTokens,
       k,
+      signal: request.signal,
+      onProgress: request.onProgress,
+      onAnswerPreview: previewSnapshot,
     });
+    throwIfAborted();
+    request.onPreview?.(previewFilter.finish(ragResult.answer.answer));
 
     const parsedTools = parseAssistantToolCalls(
       ragResult.answer.answer,
@@ -434,6 +501,7 @@ export async function runAssistantTurn(
     wantsToolExecution &&
     request.libraryExecutor
   ) {
+    request.onProgress?.("sources");
     const rewrittenQuery = rewriteFollowUpQueryWithHistory(
       request.userQuestion,
       request.history,
@@ -446,9 +514,13 @@ export async function runAssistantTurn(
       rewrittenQuery,
       history: request.history ?? [],
       contextPassage: request.selectionExcerpt,
+      replyQuote: request.replyQuote,
       contextBudgetTokens,
       k,
+      signal: request.signal,
+      onProgress: request.onProgress,
     });
+    throwIfAborted();
     citedSources = ragResult.sources;
     effectiveSourceContent = ragResult.sources
       .map(
@@ -458,10 +530,37 @@ export async function runAssistantTurn(
       .join("\n\n");
   }
 
+  const diagramSettings = useLLMProvidersStore.getState();
+  const diagramProvider = diagramSettings.diagramSubscription;
+  const diagramModel = diagramSettings.diagramSubscriptionModel;
+  const subscriptionEnabled = () => {
+    const ai = useSettingsStore.getState().settings.ai;
+    if (ai.strictLocalOnly) return false;
+    const current = useLLMProvidersStore.getState();
+    if (diagramProvider) return supportsSubscriptionConnection() && Boolean(diagramModel) &&
+      current.diagramSubscription === diagramProvider &&
+      current.diagramSubscriptionModel === diagramModel;
+    return Boolean(!current.diagramSubscription && ai.antigravityAutomaticDiagramsEnabled && hasAntigravityDesktop());
+  };
+  const typedQuestion = request.subscriptionDiagramQuestion?.trim();
+  if (typedQuestion && typedQuestion === request.userQuestion.trim() &&
+    new TextEncoder().encode(typedQuestion).length <= 8000 &&
+    request.scope === "chat" && !request.action && !request.strictLocalOnly &&
+    !wantsToolExecution && !request.isTwentyRules && !request.sourceId &&
+    !request.sourceEnvelope && !request.sourceUrl && !request.selectionExcerpt &&
+    !request.replyQuote && !request.pdfPageEvidence && !request.webSearchContext &&
+    !request.userImages?.length && !request.documentsForPrivacyCheck?.some(Boolean) &&
+    !effectiveSourceContent?.trim() && subscriptionEnabled()) {
+    subscriptionQuestion = typedQuestion;
+  }
+
   // 6. Assemble composable prompt
   const assembled = assembleAssistantPrompt({
     ...request,
     sourceContent: effectiveSourceContent,
+    systemInstruction: subscriptionQuestion
+      ? [request.systemInstruction, SUBSCRIPTION_ILLUSTRATION_INSTRUCTION].filter(Boolean).join("\n\n")
+      : request.systemInstruction,
     policy: {
       configuredContextTokens: policy.configuredContextTokens,
       promptBudgetTokens: policy.promptBudgetTokens,
@@ -470,24 +569,29 @@ export async function runAssistantTurn(
   });
 
   // 7. Execute model call
-  const executor =
-    request.chatExecutor ??
-    (async (args) =>
-      chatWithContext(
-        args.provider,
-        args.model,
-        args.messages,
-        args.context,
-        args.apiKey,
-        args.baseUrl,
-        args.temperature,
-        args.maxTokens,
-      ));
+  const executor = request.chatExecutor ?? (async (args) => {
+    if (!args.onChunk) {
+      return chatWithContext(
+        args.provider, args.model, args.messages, args.context, args.apiKey,
+        args.baseUrl, args.temperature, args.maxTokens,
+      );
+    }
+    let content = "";
+    let completion: Pick<LLMResponse, "finishReason" | "responseKind" | "usage"> = {};
+    await streamChatWithContext(
+      args.provider, args.model, args.messages, args.context,
+      { signal: args.signal, onChunk: (chunk) => { content += chunk; args.onChunk?.(chunk); }, onDone: (info) => { completion = info; } },
+      args.apiKey, args.baseUrl, args.temperature, args.maxTokens,
+    );
+    return { content, ...completion };
+  });
 
   const contextType =
     request.sourceType ??
     (effectiveSourceContent?.trim() ? "document" : "general");
 
+  throwIfAborted();
+  request.onProgress?.("model");
   const llmResponse = await executor({
     provider: request.provider as LLMProvider,
     model: request.model,
@@ -511,12 +615,27 @@ export async function runAssistantTurn(
     baseUrl: request.baseUrl,
     temperature: request.temperature,
     maxTokens: policy.maxOutputTokens,
+    signal: request.signal,
+    onChunk: previewChunk,
   });
+  throwIfAborted();
 
+  request.onProgress?.("validation");
   const parsedTools = parseAssistantToolCalls(llmResponse.content, request.tools ?? []);
   if (!wantsToolExecution) parsedTools.toolCalls = [];
+  let safeAnswer = previewFilter.finish(llmResponse.content);
+  const illustration = subscriptionQuestion ? readIllustrationIntent(safeAnswer) : undefined;
+  if (illustration) safeAnswer = illustration.answer;
+  request.onPreview?.(safeAnswer);
+  if (illustration?.requested) {
+    safeAnswer = await trySubscriptionIllustration(safeAnswer, true, subscriptionQuestion, request.signal, subscriptionEnabled,
+      diagramProvider && diagramModel ? (question, id, signal) => drawWithSubscription(diagramProvider, diagramModel, question, id, signal) : undefined);
+    throwIfAborted();
+  }
   if (request.executeTool) {
     for (const call of parsedTools.toolCalls) {
+      throwIfAborted();
+      request.onProgress?.("tools");
       call.parameters = normalizeAssistantToolParameters(call.name, request.action ? isolateCardActionParameters(call.parameters) : call.parameters, { documentId: request.sourceId, documentTitle: request.sourceTitle, sourceEnvelope: request.sourceEnvelope });
       try { call.result = await request.executeTool(call.name, call.parameters); call.status = "success"; }
       catch (error) { call.result = String(error); call.status = "error"; }
@@ -553,10 +672,11 @@ export async function runAssistantTurn(
 
   return {
     scope: request.scope,
-    answer: parsedTools.cleanedContent,
-    rawContent: wantsToolExecution ? llmResponse.content : parsedTools.cleanedContent,
+    answer: safeAnswer,
+    rawContent: wantsToolExecution ? llmResponse.content : safeAnswer,
     toolCalls: parsedTools.toolCalls,
     citations: citedSources,
+    pdfPageCitations: pdfPageEvidence && verifiedPdfPageCitations(safeAnswer, pdfPageEvidence),
     evidenceLevel: hasSourceContent ? "supported" : undefined,
     suggestSwitchToChat: false,
     rollingSummaryText: assembled.rollingSummaryText,

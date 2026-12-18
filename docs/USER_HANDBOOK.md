@@ -13,12 +13,16 @@
 5. [Deck Manager](#deck-manager)
 6. [Review Process](#review-process)
 7. [Queue Management](#queue-management)
-8. [Analytics & Progress Tracking](#analytics--progress-tracking)
-9. [Settings & Customization](#settings--customization)
+8. [Language Learning](#language-learning)
+9. [Study Plans & Guided Reading Trails](#study-plans--guided-reading-trails)
+10. [Analytics & Progress Tracking](#analytics--progress-tracking)
+11. [Sleep Tracking & Learning Insights](#sleep-tracking--learning-insights)
+12. [Settings & Customization](#settings--customization)
    - [NotebookLM Integration](#notebooklm-integration)
-10. [Advanced Features](#advanced-features)
-11. [Tips & Best Practices](#tips--best-practices)
-12. [Troubleshooting](#troubleshooting)
+   - [Health & Wearables Integration](#health--wearables-integration)
+13. [Advanced Features](#advanced-features)
+14. [Tips & Best Practices](#tips--best-practices)
+15. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -46,12 +50,31 @@ Plethora is a powerful learning application that combines two proven techniques:
 
 ### First Launch
 
-When you first launch Plethora, you'll see the **Dashboard** with four main sections:
+When you first launch Plethora, you'll see the **Dashboard** (**Today**) organized around seven primary learning destinations:
 
-1. **Queue** - Your review queue (empty at first)
-2. **Review** - Active review session
-3. **Documents** - Your document library
-4. **Analytics** - Progress statistics
+1. **Today** (`Dashboard`) - Your daily learning brief, personalized session launcher, active session runner, and continue-reading cards
+2. **Library** (`Documents`) - Your documents, extracts, audiobooks, image registry, and imports
+3. **Learn** (`Study Plans`) - Structured study plans, guided reading sessions, and language learning
+4. **Review** (`Review`) - Spaced-repetition flashcards, reading queue, and scroll mode
+5. **Discover** (`RSS`) - Smart feeds, podcasts, newsletters, and the built-in web browser
+6. **Knowledge** (`Knowledge Sphere`) - Knowledge Atlas, 2D network graph, Document Q&A, and NotebookLM
+7. **Insights** (`Learning Insights`) - Learning insights, competency progress, and analytics
+
+### Today Workspace & Personalized Learning Sessions
+
+On the **Dashboard**, **Start learning** ranks a session locally and opens the first activity. Use **Customize session** to choose Balanced, Free Exploration, Memory Retention, Exam Prep, Deep Study, or Custom. The session budget covers the whole session. Each activity has its own allocation, which you can adjust from **Session options**. If one activity finishes early, the remaining plan can use the freed time.
+
+- **Flexible** keeps suggested times advisory. Free Exploration uses Flexible by default and starts in your priority queue.
+- **Guided** shows remaining time. At an activity boundary you can keep going, extend, pause, or move to the next activity.
+- **Strict** saves progress and moves on at the activity boundary. When the overall budget runs out, Strict saves the current activity and shows the session summary.
+
+A timed review block counts ratings you commit. At the boundary, an in-flight rating can finish and an unanswered card stays due. The next incremental block can contain reading, extracts, or media from the queue, as available. Reading and playback resume through the source's saved position. Start podcast or audiobook playback from the session's own player to count intentional background listening.
+
+The session clock counts visible reading and review until the inactivity threshold, or active session-owned playback. Pauses, breaks, idle time, and system sleep gaps are excluded. Active learning time is also tracked across standalone learning surfaces—including document readers, video, podcast, and audiobook players (with 2× video playback coverage and background audio support), Focus Timer, and extract or flashcard creation—and attributed to unified learning events without double-counting reviews performed inside a guided session. Use the compact session controls on other tabs to pause, return, or inspect upcoming work.
+
+Every guided session is checkpointed locally to SQLite as it runs, preserving the session's configuration snapshot (preset, profile, and timing policy) as it existed when the session started. If the app closes unexpectedly, the Dashboard detects the interrupted session and offers to resume it without double-counting previously recorded activity. When a session ends, the completion summary displays total active learning time, break duration, completed activity counts, cards reviewed, and per-activity outcomes (such as *Material completed*, *Activity time reached*, *Session time reached*, *Ended by learner*, or *Skipped*), along with **View session details** and **View analytics** actions. Dismissing the summary never deletes the session from your history.
+
+Find default duration, inactivity and per-profile timing under **Settings → Learning → Guided learning sessions**. Use **Why am I seeing this?** on the Dashboard to inspect the local recommendation. Learning goals and AI providers are optional.
 
 ### Initial Setup
 
@@ -181,6 +204,16 @@ The file should be a flat object mapping question text to card data:
 - Dropping the same file twice won't create duplicates — existing cards are skipped.
 - Cards marked `known_pile: true` are imported as suspended.
 
+#### Ingestion Airlock & Chapter/H2 Pre-Chunking
+
+When staging incoming browser clips or long documents in **Needs Review**, click **Airlock Triage** to route material before it floods your active queue:
+- **`[1]` Active Course High-Priority (`P10`)**: Queues immediately for urgent study.
+- **`[2]` Evergreen Low-Priority (`P65`)**: Schedules into normal incremental intake.
+- **`[3]` Reference Only Vault (`P95`, Archived)**: Stores for reference/search without entering your due SRS queue.
+- **`[C]` Pre-Chunk by Chapter / H2 Headings**: Splits Markdown (`## ` / `# `) or HTML (`<h2>` / `<h1>`) documents into ordered child sections that inherit the chosen tier priority.
+
+**Example:** Importing a 3-section Markdown article (`## Consensus Basics`, `## Leader Election`, `## Log Replication`) with **Pre-Chunk by Chapter / H2 Headings** enabled and pressing `1` creates 3 titled sections at Priority 10.
+
 ### Document Viewer
 
 Once imported, open any document to access:
@@ -207,6 +240,26 @@ Once imported, open any document to access:
 3. **Add Note**: Select text → Click "Note" button
    - Attach your thoughts/notes
    - Notes appear with extracts
+
+4. **Docked Split Q&A / Cloze Creator (`Ctrl/Cmd + Shift + Q`)**:
+   - Opens Q&A or Cloze creation side-by-side with the reader instead of blocking the passage.
+   - Use **Insert Selection into Question** or **Insert Selection into Answer** to pull highlighted text directly into the active field.
+
+5. **Priority Inheritance Chip & Chained Cloze (`C`)**:
+   - The selection bar displays the document's inherited priority (`P<N>`). Hold `Shift` and scroll over the chip (`Shift+Wheel`) to nudge priority ±5%.
+   - After creating an inline extract, `ArrowUp` / `ArrowDown` adjusts its priority for 4 seconds.
+   - Click **[C] Cloze** to generate a chained cloze card in one keystroke without leaving the reader.
+
+6. **Selection-Anchored Socratic Margin (`Ctrl/Cmd + J`) & Graceful AI Fallbacks**:
+   - Highlight a passage and press `Ctrl/Cmd + J` (or click **⌘J Socratic**) to open an inline AI thread anchored to your quote.
+   - Click **Convert Explanation to Extract** or **Convert to Flashcard** to save any AI explanation in one click.
+   - If your local or remote LLM is offline or times out, **Graceful AI Fallback** preserves your quote and prompt and offers **Fallback to Manual Extract** or **Retry with Smaller Context (50%)**.
+
+7. **Table, Math & Code Breakout View**:
+   - Hover or focus any wide `<table>`, `.katex-display` equation, or `<pre><code>` block (in Markdown, EPUB, or Extracts) and click **Breakout View** to open an isolated `0.5x–3.0x` pan-and-zoom modal (`+`, `-`, `0` to reset, `Esc` to close).
+
+8. **Subway Minimap**:
+   - Toggle **Subway Map** in the Extracts sidebar to view document sections and extracts color-coded by mastery state.
 
 ### Document Organization
 
@@ -244,15 +297,15 @@ Once imported, open any document to access:
 - **Difficulty**: How hard the item is for you (1–10 scale)
 - **Retrievability**: Current probability of recall (0–100%), derived from the dual-trace model
 
-### Understanding Plethora Adaptive
+### Understanding SM-18
 
-**Plethora Adaptive** is the previous-generation scheduler in the family. It represents a significant evolution over Plethora Classic, introducing memory stability modeling and a data-driven approach to interval calculation.
+**SM-18** is the previous-generation scheduler in the family. It represents a significant evolution over SM-2, introducing memory stability modeling and a data-driven approach to interval calculation.
 
-Plethora Adaptive:
+SM-18:
 
 1. **Models Forgetting Exponentially**: Uses the formula `R = 0.9^(t/S)` to calculate retrievability — the probability that you'll remember an item at time `t` given its stability `S`
 2. **Tracks Difficulty Independently**: Maintains a difficulty value `D ∈ [0, 1]` for each item, updated using a trailing-average formula that becomes more responsive with each repetition
-3. **Uses a 3D SInc Matrix**: Looks up the Stability Increase factor from a 21×21×21 matrix indexed by binned difficulty, stability, and retrievability — this is the core of Plethora Adaptive's intelligence
+3. **Uses a 3D SInc Matrix**: Looks up the Stability Increase factor from a 21×21×21 matrix indexed by binned difficulty, stability, and retrievability — this is the core of SM-18's intelligence
 4. **Handles Lapses Gracefully**: On failure, reduces stability by a factor of 0.87 (divided further by accumulated lapses) and resets the repetition counter, but preserves the difficulty estimate
 5. **Computes Intervals from Stability**: Derives the next review interval from the desired retention target: `interval = S × ln(1-FI) / ln(0.9)`
 
@@ -263,24 +316,24 @@ Plethora Adaptive:
 - **SInc**: The Stability Increase factor looked up from the 9,261-entry matrix — how much stability grows after each successful review
 - **Lapses**: Count of failures, which penalize future stability on subsequent lapses
 
-### Understanding Plethora Precision
+### Understanding SM-20 and the Algorithm Arena
 
-Plethora's **Plethora Precision** option is the **Algorithm Arena** — a faithful reimplementation of the original scheduler that runs **five** spaced-repetition algorithms in parallel on every flashcard and blends their predictions into one schedule. The five competitors, with the default blend weights they start at:
+Plethora's **SM-20** option is an **Algorithm Arena** — an independent ensemble implementation that runs **five** spaced-repetition algorithms in parallel on every flashcard and blends their predictions into one schedule (distinct from a pure single-kernel SM-20 mode). The five competitors, with the default blend weights they start at:
 
 | Slot | Model | Default weight | Learns how? |
 |------|-------|---------------:|-------------|
-| 1 | **Plethora Classic** | 6% | Fixed |
-| 2 | **Plethora Classic 15** | 14% | Continuously, on every review |
-| 3 | **Classic 19** | 45% | Continuously, on every review |
-| 4 | **Plethora Precision** (the 35-parameter "M4" forgetting-curve kernel) | 25% | On-demand, via the Optimize button |
+| 1 | **SM-2** | 6% | Fixed |
+| 2 | **SM-15** | 14% | Continuously, on every review |
+| 3 | **SM-19** | 45% | Continuously, on every review |
+| 4 | **SM-20** (the 35-parameter "M4" forgetting-curve kernel) | 25% | On-demand, via the Optimize button |
 | 5 | **FSRS** | 10% | On-demand, via the Optimize button |
 
 **How the blend works.** Each model independently produces a stability estimate for the card; the Arena takes a weighted average and derives the next interval from that. The weights are not fixed — they **adapt to you**. Every time you review a card whose previous review was at least a day ago, the Arena scores each model's *previous* prediction against what actually happened (you remembered or forgot) and nudges the weights toward whichever models have been predicting you best. No model is ever fully eliminated, so a slow starter can recover.
 
 **Two ways it learns:**
 
-1. **Automatically, on every review** — the Plethora Classic 15 optimizer and Classic 19 matrices update immediately, and the blend weights shift. This starts with your very first review. You can watch it in Settings → Learning: the **Arena weights** panel shows each model's current percentage and, once you have enough scored reviews, an **R-Metric** (how much better the blended prediction does than Classic 19 alone).
-2. **On-demand, when you click Optimize** — two of the five competitors (the Plethora Precision kernel and FSRS) can be fitted to your personal review history. These fits are gated behind a minimum amount of data (roughly several hundred day-spaced reviews) and a held-out validation check: a fit is only accepted if it genuinely beats the shipped defaults on reviews the fit hasn't seen. Until then the Optimize buttons report "Not enough review history yet" and those two models keep using their default parameters.
+1. **Automatically, on every review** — the SM-15 optimizer and SM-19 matrices update immediately, and the blend weights shift. This starts with your very first review. You can watch it in Settings → Learning: the **Arena weights** panel shows each model's current percentage and, once you have enough scored reviews, an **R-Metric** (how much better the blended prediction does than SM-19 alone).
+2. **On-demand, when you click Optimize** — two of the five competitors (the SM-20 kernel and FSRS) can be fitted to your personal review history. These fits are gated behind a minimum amount of data (roughly several hundred day-spaced reviews) and a held-out validation check: a fit is only accepted if it genuinely beats the shipped defaults on reviews the fit hasn't seen. Until then the Optimize buttons report "Not enough review history yet" and those two models keep using their default parameters.
 
 **Why it may say it hasn't started training.** Only reviews spaced at least **a day apart** carry signal — first reviews and same-day re-reviews tell the Arena nothing (every model correctly predicts you'll remember), so they don't count toward the scored total. If you have only a handful of cards, expect the Arena weights to stay near their defaults and the R-Metric to stay hidden until those cards start coming back at day-scale intervals. This is expected, not a bug.
 
@@ -288,23 +341,23 @@ Plethora's **Plethora Precision** option is the **Algorithm Arena** — a faithf
 - **Stability (S)**: Each model's estimate of how long the memory persists (days); the Arena blends these.
 - **Difficulty (D)**: Each model's item-difficulty estimate.
 - **Arena weights**: The live blend percentages per model, shown in Learning settings.
-- **R-Metric**: Relative improvement of the blend over Classic 19 alone, computed over a decaying window of your reviews.
+- **R-Metric**: Relative improvement of the blend over SM-19 alone, computed over a decaying window of your reviews.
 
-**How Plethora Precision differs from FSRS-7:**
+**How SM-20 (Algorithm Arena) differs from FSRS-7:**
 - FSRS-7 is the single production scheduler and the only option shown in Learning settings.
-- Plethora Precision is a legacy experimental ensemble that pits five algorithms against each other and lets your own data pick the blend. It remains in the codebase for research but is hidden from the scheduler picker.
+- SM-20 (Algorithm Arena) is a legacy experimental ensemble that pits five algorithms against each other and lets your own data pick the blend (whereas Pure SM-20 Mode runs only the M4 kernel directly). It remains in the codebase for research but is hidden from the scheduler picker.
 
-#### Choosing a Memory Horizon after an Plethora Precision review
+#### Choosing a Memory Horizon after an SM-20 review
 
 Under **Settings → Learning → Algorithm Arena → After each rating**, choose how much scheduling detail you want:
 
 - **Keep the flow (recommended)** commits Arena's weighted pick immediately and moves to the next card. This is the default.
 - **Show the Arena** pauses after an eligible rating and opens the **Memory Horizon**, with your answer still visible while the five models show where they would place the next review.
 
-The same compact choice appears below the six Plethora Precision rating controls, so the next rating can use a different mode without leaving the review. Both modes run and train the same five collection models; this setting changes only whether you make the final interval choice. The decision step remains limited to normal Plethora Precision flashcard reviews; document reading, cram mode, other algorithms, and **Pure Plethora Precision Mode** keep their existing direct scheduling flow.
+The same compact choice appears below the six SM-20 rating controls, so the next rating can use a different mode without leaving the review. Both modes run and train the same five collection models; this setting changes only whether you make the final interval choice. The decision step remains limited to normal SM-20 flashcard reviews; document reading, cram mode, other algorithms, and **Pure SM-20 Mode** keep their existing direct scheduling flow.
 
 - **Arena Pick** is selected by default. It is the weighted recommendation and is usually the best choice when you want the Arena to decide.
-- **Plethora Classic, Plethora Classic 15, Classic 19, Plethora Precision, and FSRS** let you deliberately follow one model's exact proposal for this review. Choosing one does not give that model extra voting weight; future weights continue to learn only from prediction accuracy.
+- **SM-2, SM-15, SM-19, SM-20, and FSRS** let you deliberately follow one model's exact proposal for this review. Choosing one does not give that model extra voting weight; future weights continue to learn only from prediction accuracy.
 - **Custom** accepts an amount and unit or a position on the logarithmic time lens. The displayed bounds protect against invalid schedules, and the exact due date updates before you confirm.
 - **Why this interval** expands the proposals, current weights, and the Arena range. The range is the earliest-to-latest interval proposed by the five models, not an uncertainty or confidence interval.
 
@@ -315,7 +368,7 @@ Keyboard controls while the Memory Horizon is open:
 | Key | Action |
 |-----|--------|
 | `←` / `→` | Explore proposals in time order |
-| `1`–`5` | Select Plethora Classic, Plethora Classic 15, Classic 19, Plethora Precision, or FSRS |
+| `1`–`5` | Select SM-2, SM-15, SM-19, SM-20, or FSRS |
 | `A` | Select Arena Pick |
 | `M` | Select Custom |
 | `Enter` or `Space` | Confirm the displayed schedule |
@@ -325,7 +378,7 @@ In hands-free audio review, Plethora automatically confirms Arena Pick so playba
 
 ### Document Reading Schedule (Incremental Reading)
 
-FSRS-7 is the **flashcard** scheduler — it trains on Q&A, cloze, and basic cards, where the goal is long-term recall. (Legacy schedulers such as Plethora Adaptive and Plethora Precision remain in the codebase but are hidden from the UI.) **Documents** (the articles, papers, and passages you read via Incremental Reading) are scheduled by a **modified FSRS-7** — the *Engaging* scheduler — tuned for a different goal: keeping content in regular rotation rather than maximizing long-term retention of a single fact. It runs in its own FSRS instance, separate from your flashcard scheduler, so the **stability**, **stability (fast)**, and **difficulty** values you see for a document in the Schedule view are real FSRS-7 memory parameters.
+FSRS-7 is the **flashcard** scheduler — it trains on Q&A, cloze, and basic cards, where the goal is long-term recall. (Legacy schedulers such as SM-18 and SM-20 remain in the codebase but are hidden from the UI.) **Documents** (the articles, papers, and passages you read via Incremental Reading) are scheduled by a **modified FSRS-7** — the *Engaging* scheduler — tuned for a different goal: keeping content in regular rotation rather than maximizing long-term retention of a single fact. It runs in its own FSRS instance, separate from your flashcard scheduler, so the **stability**, **stability (fast)**, and **difficulty** values you see for a document in the Schedule view are real FSRS-7 memory parameters.
 
 **Two scheduling tracks, not one.** This is the single biggest source of confusion:
 
@@ -655,6 +708,17 @@ Extract rows in the queue open a dedicated **extract reader** — the extract's 
 - Read the extract's full content (rich HTML when preserved, plain text otherwise)
 - **Rate** it (Again / Hard / Good / Easy) — the queue updates immediately with the new schedule, no reload needed
 - **Open source document** to jump back into the document viewer at the extract's highlighted card. If the source document can no longer be loaded, the button is disabled with an explanation
+- **Ghost Context Peek (`Alt`-hold)**: Hold `Alt` (or click the context peek toggle) while reviewing an extract to preview surrounding paragraphs from the parent document without leaving the queue
+- **End-of-Item Triage Bar**: At the bottom of an extract, use quick triage actions (`Keep`, `Postpone`, `Archive`) to dispose of finished or low-value passages
+
+### Queue Session Modes, Hygiene & Mobile Ergonomics
+
+- **Zen vs. Architect Density (`Ctrl/Cmd + \`)**: Toggle globally between **Zen** mode (clean reading/review surface with scheduling telemetry hidden) and **Architect** mode (full FSRS stability, difficulty, and interval telemetry visible).
+- **Unified Session Header & Provenance Pill**: Switch between **Adaptive** and **Strict Manual** ordering directly from the session header, and click the provenance pill to jump to the item's source document.
+- **Timebox Playlists & Completion Ring**: Launch bounded sessions (**15m**, **45m**, or **10m Commute**) from the Queue Scroll view and track progress with the 0–100% completion ring.
+- **Triage Compost Sweep**: Open the Compost Sweep modal in Queue Scroll view to rapidly triage stale postponed items using `[J]`, `[K]`, `[L]`, and `[Backspace]`.
+- **Inline Leech Refactor Wizard**: Flashcards with `4+` lapses automatically display a refactor banner offering **Split into Simpler Clozes**, **Rewrite via Local AI**, or **Demote to Reading Extract**.
+- **Mobile Queue Ergonomics**: On phone layouts, use the **Commute Audio Queue** toggle, the one-handed **Bottom Thumb-Arc** dock (`Again`/`Hard`/`Good`/`Easy` and `Boost Priority (-10)`/`Defer (+10)`), and **double-tap any preview paragraph** to capture it straight to your Desktop Inbox.
 
 ### Priority System
 
@@ -890,7 +954,7 @@ To set a temporary learning target for a study block:
 
 Tag-Aware Scheduling adds semantic intelligence to the review queue.
 When enabled in Settings, TAS applies two post-processing passes over
-your due items without changing underlying Plethora Precision/FSRS intervals:
+your due items without changing underlying SM-20/FSRS intervals:
 
 - **Prerequisite Gating**: Blocks items whose tag prerequisites haven't
   reached the configured maturity threshold.  Foundational material is
@@ -972,7 +1036,7 @@ interference jitter is applied for those tags.
 
 #### Tag Maturity
 
-A tag is **mature** for an item when that item's Plethora Precision/FSRS stability
+A tag is **mature** for an item when that item's SM-20/FSRS stability
 meets or exceeds the tag's `maturityThreshold` (default 0.8).  The
 overall maturity ratio is `matureCount / itemCount`.
 
@@ -995,47 +1059,206 @@ overall maturity ratio is `matureCount / itemCount`.
 
 ---
 
+## Language Learning
+
+Use Plethora to learn a language while you read, watch, and review. The language features work across documents, videos, the queue, and study plans: you build a **language profile**, peek at words as you encounter them, ask an **AI tutor** for help, practice with **shadowing, dictation, pronunciation, and writing**, and let **learner evidence** suggest what to work on next.
+
+### Turning on Language Learning
+
+1. Open **Settings → Language Learning** and enable **Language Learning**.
+2. Open the **Language Learning** tab and create a **language profile**: choose your target language, your base language, and an estimated proficiency.
+3. Configure an AI provider in Settings (cloud or local) — the tutor, translation, and writing modes need one. Speech modes (shadowing, dictation, pronunciation) additionally need a speech-recognition provider (for example Groq) and microphone permission.
+
+Profiles drive everything below: the AI tutor adapts to your vocabulary, and dictionary peek tracks your knowledge state per word.
+
+### Dictionary Peek
+
+Select any word or phrase in a document, transcript, or video:
+
+- The **Language Peek** popover shows the definition, translation, pronunciation, and (where available) a sentence example.
+- **Memorize** sends the word to **Flashcard Studio** as a language draft.
+- **Extract** saves it as a studying extract; **Replay** replays the original audio when an aligned recording exists.
+
+### AI Tutor
+
+The tutor is a conversational assistant that understands your level and the text you are studying.
+
+**Starting a tutor session:**
+- In a document: select a sentence, then choose **Tutor** (or **Explain**) from the selection menu.
+- From the dictionary peek: tap **Explain** on the word.
+- In a video: use the **Tutor** button on the current sentence.
+- In the queue: video-extract clips show an **Ask tutor** chip.
+
+**Modes:** Explain, Roleplay, Rewrite, Grammar, Pronunciation, Collocation, Translate, Minimal Pair, Conversation, Correction, and Practice. Every reply states how it was produced — **grounded** (from your source material), **generated**, or **general** — and which privacy path it used (local or cloud; cloud analysis requires your consent).
+
+**Session history:** completed tutor responses are saved to a local **Tutor history** panel (the newest 50). From there you can **delete** an individual session, **clear all**, or **export** the history as a JSON file. Deleting or exporting only affects your local history — provider data is never modified.
+
+**Cancelling & retrying:** stop an in-flight reply with **Cancel**; re-run the same request with **Retry**.
+
+### Practice Modes
+
+The **Practice** area (Language Learning tab) offers:
+
+- **Shadowing** — repeat after native audio. The session uses the original audio clip from the text or video you were studying when one is available, and falls back to text-to-speech otherwise.
+- **Dictation** — listen and type what you hear, using the same original-audio range.
+- **Pronunciation** — compare your recording with the target pronunciation.
+- **Writing** — write responses and get corrections.
+- **Voice conversation** — chat out loud with the tutor.
+
+Attempts appear under **Recent attempts** in the practice hub.
+
+### Video & Media Alignment
+
+In a video, each sentence gets its own control row: **Replay**, **Loop**, **Auto-Pause**, **Translate**, **Mine**, **Tutor**, and **Practice**. Replay prefers the **original audio** at the exact sentence position; if the recording is missing, stale, ambiguous, or low-confidence, it falls back to text-to-speech. **Mine** creates a flashcard draft that keeps the clip's **media range**, so the card remembers exactly where in the video it came from. Practice launches reuse the same range, so shadowing and dictation play the right clip.
+
+### Flashcard Studio
+
+Language drafts arrive in Flashcard Studio from **Memorize** (dictionary peek), **Mine** (video), and language practice. Drafts keep their **provenance** — the source document or video, the exact media range, and the language profile — so you can always trace a card back to where you met it.
+
+### Study Plans
+
+Study plans work hand-in-hand with language learning:
+
+1. When creating or editing a plan, link a **language profile** (and optionally set a target proficiency and language focus).
+2. Open the plan and look for the **Learner evidence** panel. It compares the plan's goals against your real learning data and recommends next steps:
+   - **Vocabulary coverage** — when a goal's terms barely overlap your known vocabulary.
+   - **Practice refresh** — when you have few accepted practice attempts in the last two weeks.
+   - **Flashcard mining** — when your language-linked flashcard collection is still small.
+3. Each recommendation has an **Open Language Learning** button that jumps straight to the Language Learning tab.
+
+---
+
+## Study Plans & Guided Reading Trails
+
+Turn your books, articles, and transcripts into a structured, objective-grounded curriculum with **Study Plans** and **Guided Reading Trails**.
+
+### Study Queue, List & Graph Views
+
+Inside any Study Plan's **Curriculum Outline** tab, switch between three complementary views:
+
+- **Queue**: Your step-by-step **Study Queue**, highlighting the next recommended reading assignment (`Continue Learning`), estimated reading time, upcoming assignments, blocked prerequisites, and completed items.
+- **List**: Browse and edit curriculum nodes, learning objectives, and linked reading passages.
+- **Graph**: Visualize prerequisite dependencies across topics in an interactive curriculum graph.
+
+### Generating & Customizing a Study Trail
+
+1. Open a Study Plan and select the **Queue** view under **Curriculum Outline**.
+2. Click **Generate Study Trail** (or **Rebuild Study Trail** after editing sources or objectives).
+3. Plethora analyzes the structure of your selected source documents — automatically filtering out tables of contents, bibliographies, and incidental mentions — and pairs each learning objective with coherent, prerequisite-ordered reading segments.
+4. Click **Preview & Edit Trail** to inspect segment provenance, swap in alternative passages, adjust manual order, defer items, or report irrelevant matches.
+
+### Guided Reading Mode
+
+Clicking **Start Guided Reading** opens the assigned passage directly in the Document Viewer with a dedicated **Guided Reading Mode** sidebar:
+
+- **Assigned Boundaries & Context**: Displays the start/end section markers, estimated duration, and why this segment was selected for the learning objective.
+- **Progress Tracking**: Tracks your reading progress within the assigned range (you can continue reading beyond the boundaries at any time).
+- **Queue Navigation (`Prev` / `Next`)**: Move directly between reading assignments in your study plan using the **Prev** / **Next** controls (or **Next: \<Topic\>**) without returning to the Study Plans tab.
+- **Notes, Extracts & Socratic Tutor**: Capture notes/extracts or open the persistent **Assistant** panel (whose conversations are saved per document and video) while reading.
+
+### Multiple-Choice Comprehension Checks
+
+After finishing a reading assignment, click **Finish Reading → Check Understanding** to open a low-stakes **Comprehension Check (Formative)**:
+
+- **Multiple Choice by Default**: Presents a 4-option (`A`–`D`) multiple-choice question grounded in the passage you just read (AI-generated when a provider is configured, with a deterministic offline/privacy-safe fallback).
+- **Flexible Question Angles**: Switch between *Explain in your own words*, *Apply to a new example*, *Distinguish related ideas*, *Trace the argument*, *Spot a misconception*, and *Source-grounded synthesis*, or click **New Question**.
+- **Optional Written Mode**: Click **Write my own answer** at any time if you prefer to type a free-form explanation.
+- **Immediate Feedback & Next Assignment**: Checking your answer highlights the correct option, explains the reasoning, and provides a **Next: \<Topic\>** button to advance straight to the next reading assignment. Formative checks never mutate your formal exam grades or FSRS flashcard intervals.
+
+### Targeted Remediation & Assessment Eligibility
+
+- **Targeted Remediation**: Unmet learning gaps surface automatically as remediation items in your Study Queue, linking back to prerequisite concepts or the relevant passage.
+- **Assessment Eligibility**: Track readiness for formal Study Plan assessments under **Guided**, **Open**, or **Test-Out** policies.
+
+### Lessons and your starting point
+
+Open a draft or published plan, pick a topic, and choose **Start lesson**. The lesson opens in a wide workspace with **View source** and **Pin source** when material is linked. You can write your reasoning or use **Practice with choices** when offered; lesson questions are tied to the topic and objective, not a fixed demo. **Check starting point** is optional. It checks a prerequisite when one is available, otherwise the current topic. If your reasoning reveals a gap, the tutor explains it and gives you an unhinted problem in a different situation. A correct guess alone doesn’t count as understanding. Unfinished checks and evidence stay on this device and can guide later practice; they don’t change formal grades or mark a topic complete. If a check can’t start, confirm the configured model and linked source are available, then retry or choose **Keep studying**. If the model times out, try again when it is idle or select another configured model.
+
+
+After the explanation, choose **Try a variation** to apply the idea in a new situation without hints. If the check still finds a gap, choose **Practice this prerequisite** (or **Practice this idea**). If you show your reasoning, Plethora offers the next linked prerequisite or **Continue to the lesson**, which returns you to the original question. You don’t need to open Scoped Tutor to follow this path.
+For text tutoring in Study Plans, Plethora remembers your approval for the same model, endpoint, and request budget on this device. This covers eligible lesson passages and written reasoning you submit for feedback. A different model or endpoint needs a new approval. To reset it, choose **Forget saved lesson model approvals** in **Check starting point**.
+
+**Mixed review.** Starting-point checks put ideas into your Study Plan’s review queue on this device. An unresolved idea returns the next day; supported recall widens the interval. In Plan Home or the plan editor, choose **Start mixed review** when items are due. A fresh scenario asks for your answer and reasoning without naming the concept. The model is called only when you ask for a problem or submit an answer. You can close and resume a generated problem or choose **Review this tomorrow**. Reviews do not affect grades, and local-only and excluded sources keep their privacy restrictions.
+
+**Personal prerequisites.** In a Study Plan, open **Curriculum Outline → Graph**, select a topic, and expand **Personal prerequisites**. Choose **Suggest prerequisites** to look for missing links between existing topics. Review the rationale and any supporting quote before keeping a suggestion. A kept link appears in the graph and is available to starting-point checks; those checks can reuse evidence from other lessons in the same plan. Remove the link from the same panel at any time. The saved curriculum, grades and other devices are not changed. A library-backed plan requires current source material; model-only suggestions are visibly unverified. Cloud approval for graph suggestions is separate from tutoring approval because it includes the shortlist of topic titles. Starting-point checks and mixed reviews share the same tutoring approval when the model, endpoint and request budget match.
+
+**Start from a goal.** In an open Study Plan, type what you want to understand and open one of the matched lessons. The goal stays on this device and isn’t saved; Plethora searches existing topics rather than rewriting the curriculum. Inside **Check starting point**, choose a focus when several prerequisites are available. If your reasoning exposes a source-backed gap, the lesson may pause for an optional check on the smaller missing concept before you try a fresh variation.
+
+**Reasoning across lessons.** After demonstrating an idea in a source-backed variation, use **Save what you learned** to keep a claim, your reasoning steps, and the supporting passage. Later, open **Reasoning from earlier lessons** to review a note or explicitly connect it to the current lesson. You can opt a note into other plans with the same verified source. This stays on the device; it is not a grade or mastery update.
+
+**Independent practice and side questions.** In Graph, select a topic and choose **Practice independently** for open-ended problems without changing grades or the Mixed review schedule. Where shown, **Dictate reasoning** puts the transcript into the answer box for review before submission. Confidence is optional and does not mark mastery. **Ask about this step** opens a separate conversation without replacing your answer; the model receives no hidden answer key. Cloud side questions ask for their own transfer approval.
+
+**Teach from a free-form goal.** From Study Plans, open the teaching session and describe what you want to learn. You can optionally paste study material. Review the suggested route and revise it before you work through its steps. This session does not rewrite an existing Study Plan or change your grades. Model requests are explicit, and model-generated knowledge is not the same as a verified library source.
+
+**Growing your reasoning graph.** You can opt in to grow a local reasoning graph from successful source-backed checks. It connects learner reasoning to the claims it supports, with links back to source passages. This does not run an extra model request by itself. Review or remove saved reasoning, and control whether it can be reused in another plan with the same verified source.
+
+**Built-in dictation on Linux.** The Linux AppImage uses the system’s PipeWire audio capture and an installed local Whisper model. Connect a microphone and set it as the system’s input. If dictation is unavailable, check that your system has PipeWire audio tools and a local speech model is installed. Audio stays on the device, and the app puts the transcript in the answer box for you to review before sending.
+
+### Practice a passage
+
+Select the relevant text in the reader and choose **Practice this passage** (or **Practice** in the compact selection bar), then **Generate practice**. Predict, read the explanation, then try a variation. If the PDF selection included unrelated text, select a smaller section; if the model couldn’t ground the exercise, select a longer, more relevant passage. If cloud approval is required, review what will be sent and the execution budget. You can remember approval for passage practice with that model and endpoint on this device, or use **Forget saved model approval** in the practice screen. The saved approval doesn’t cover sending your optional written reasoning for feedback. Press **Esc** or click outside the practice dialog to return to the reader.
+
+### Diagrams in answers and original PDF figures
+
+Ask a normal question in **Assistant**, **Document Q&A**, or a supported Study Plans tutor. The model can include a diagram without being asked explicitly, but not every answer needs one. **Expand diagram** opens a larger view. Supported illustrations include step sequences, relationship graphs, inclined-plane force diagrams, quadratic plots, and 2D molecular structures. Try “What does aspirin look like?” and select **Look up structure**. Plethora sends just the compound name to PubChem, not your chat or document, and shows the source record with the diagram. Plethora draws the verified structure as a scalable SVG when possible; otherwise it labels the PubChem reference image. If several records match, choose the one you meant. A few common structures are available offline; other compounds need a connection and a usable PubChem record. No match means no guessed structure. Check generated figures and equations against the source.
+
+To explain a figure that’s already in a PDF, choose **Explain figure** in the PDF toolbar and drag around it on one page. Review the crop, pick an enabled image-capable model, then request the explanation. Numbered arrows are optional. A supported Ollama vision model running on this device can keep the crop local; cloud models receive only the previewed crop after you choose **Send crop and explain**. A text-only model won’t appear in the vision picker. If local Ollama is loading or busy, you can cancel and try again once it’s idle. AI-excluded documents cannot be sent for explanation; local-only policies block cloud vision.
+
+### Optional language profiles
+
+If language learning is enabled, the plan’s language-profile controls are collapsed until opened. Choose **None** in the plan’s profile selector and save to unlink that plan. To hide these controls everywhere, turn off **Show language-learning tools in readers** in **Settings → Language Learning**.
+
+---
+
 ## Analytics & Progress Tracking
 
 ### Dashboard Overview
 
-The Analytics dashboard provides comprehensive insights:
+The **Analytics** tab unifies guided learning sessions, spaced-repetition reviews, incremental reading, media playback, Focus Timer sessions, and Study Plans into a single local-first analytics workspace. Use the top filter bar to switch between seven sections—**Overview**, **Learning Sessions**, **Memory & Reviews**, **Reading & Media**, **Study Plans**, and **Habits & Goals**, plus **Learning Insights**—and slice any view by date preset (**Today**, **Yesterday**, **Last 7 days**, **Last 30 days**, **Last 90 days**, **This year**, **All time**, or **Custom**).
 
-**Key Metrics:**
+**Today's Horizon & Study Plans Bridge:**
+- **Top-Down Milestones**: Shows active Study Plans, upcoming curriculum topics, and pending Assessments with a 1-click **Resume Milestone** launcher.
+- **Bottom-Up Organic Discovery**: Shows due FSRS reviews and high-priority extracts with a 1-click **Launch Queue Session** launcher.
+- **Inject Weak Concepts into Queue**: On any Knowledge Gap Card, click **Inject Weak Concepts into Queue** to spawn a high-urgency (`Priority 8`) extract and linked flashcard from the underlying source passage.
+
+**Key Metrics & Metric Provenance:**
+- **Active Learning Time**: Monotonic, overlap-merged active study duration across guided sessions and standalone surfaces (excluding idle time, breaks, and sleep gaps)
 - **Cards Due Today**: Number awaiting review
 - **Total Cards**: All cards in system
-- **Retention Rate**: Percentage remembered
+- **Recall / Retention Rate**: Percentage remembered (when no graded reviews exist in the selected range, Plethora displays *Unavailable* rather than fabricating `0%`)
 - **Study Streak**: Consecutive days of activity
 - **Cards Learned**: Total cards created
 
-### Activity Charts
+### Learning Sessions & History
 
-**30-Day Activity:**
-- Bar chart showing reviews per day
-- Color-coded by rating (Again/Hard/Good/Easy)
-- Identify patterns in your study habits
+The **Learning Sessions** section stores a permanent, searchable history of your guided learning sessions:
 
-**Learning Curve:**
-- Line chart showing total cards over time
-- Track growth of your knowledge base
+- **Session List & Filtering**: Filter historical sessions by date range, preset, lifecycle state (completed, ended early, interrupted, or exited), or search query.
+- **Session Detail Drill-Down**: Click any session (or choose **View session details** from a session completion summary) to inspect planned vs. active, paused, and break durations, the frozen preset and timing policy snapshot, per-activity completion reasons and progress, direct links to underlying documents or decks, and a comparison against your historical sessions.
 
-### Statistics
+### Activity Charts & Reading / Media
+
+**Overview & Activity Charts:**
+- **30-Day Activity & Review Heatmap**: Bar chart and calendar heatmap showing daily reviews and active learning time, color-coded by rating (Again/Hard/Good/Easy)
+- **Learning Curve**: Line chart showing total cards and knowledge base growth over time
+- **Reading & Media**: Aggregates active time and completion progress across documents, extracts, video players, podcasts, audiobooks, and Focus Timer sessions
+- **Study Plans**: Tracks curriculum milestone completion, assessment scores, and guided reading progress
+
+### Memory & Reviews Statistics
 
 **Review Stats:**
-- Total reviews completed
-- Average rating distribution
-- Reviews per day/week/month
+- Total reviews completed and rating distribution (Again / Hard / Good / Easy)
+- Reviews per day, week, or month
+- Deduplicated accounting: reviews completed inside a guided session count toward both that session's summary and your overall review history without double-counting
 
 **Card Stats:**
-- Total cards by category
-- Cards by type (Flashcard, Cloze, etc.)
-- New vs. mature cards
+- Total cards by category and type (Flashcard, Cloze, Q&A, Image Occlusion)
+- New vs. mature cards, Knowledge Health, and the **Leech Dashboard**
 
-**Algorithm Metrics (FSRS/Plethora Adaptive):**
-- Average stability
-- Average difficulty
-- Predicted retention
-- Memory performance
+**Scheduler-Aware Algorithm Metrics (FSRS / SM-20):**
+- Average stability and difficulty
+- Predicted retrievability and forgetting curve
+- **Forecast Simulator**: Project upcoming review workload
 
 ### Category Breakdown
 
@@ -1046,32 +1269,87 @@ View performance by subject area:
 - Activity level per category
 - Identify strong/weak areas
 
-### Goals & Streaks
+### Habits, Goals & Streaks
 
-**Setting Goals:**
-1. Click **Analytics** → **Goals**
-2. Set daily/weekly targets:
-   - Cards to review
-   - Cards to create
-   - Study time
-3. Track progress visual indicators
+**Setting Versioned Goals:**
+1. Open **Analytics** → **Habits & Goals**
+2. Set daily/weekly targets for cards to review, active study minutes, or sessions completed
+3. Historical goal attainment respects the target version active on each past date, so changing a goal today does not rewrite past adherence
+4. Track progress indicators and consistency streaks
 
 **Study Streaks:**
-- Consecutive days with activity
-- Current streak displayed on dashboard
-- Maintain streaks for motivation
+- Consecutive days with qualifying learning activity
+- Current and longest streaks displayed on the dashboard
 
-### Export Statistics
+### Personalized Learning Insights
 
-Export your data for analysis:
+The **Learning Insights** section generates offline, deterministic observations from your local learning history without sending data to external servers:
 
-1. Click **Analytics** → **Export**
-2. Choose format:
-   - **CSV**: Spreadsheet compatible
-   - **JSON**: For custom analysis
-   - **PDF**: Printable report
-3. Select date range
-4. Include metrics (reviews, cards, retention)
+- **Six Toggleable Categories**: Filter insights across **Progress**, **Memory**, **Habits**, **Balance**, **Study Plans**, and **Goals**.
+- **Sample-Size & Validity Gating**: Insights display confidence levels and sample counts (`n=...`) and are automatically suppressed when history is too small (for example, fewer than 5 guided sessions or 20 graded reviews) to avoid misleading conclusions.
+- **Dismissal & Preferences**: Dismiss individual insights or toggle entire categories off at any time. (Optional sleep and circadian correlations remain isolated in the separate Health Vault under **Sleep Tracking & Learning Insights**.)
+
+### Data Ownership, Export & Privacy
+
+All learning analytics run locally and offline. From **Analytics** → **Overview** (**Data Ownership, Export & Privacy**) or **Analytics** → **Export**, you can:
+
+1. **Export JSON** or **Export CSV**: Download a complete analytics bundle for the active date range and filters (or export printable **PDF** summary reports).
+2. **Clear session history**: Delete stored guided session and active-time interval records without affecting your spaced-repetition `review_results` or scheduler state.
+
+---
+
+## Sleep Tracking & Learning Insights
+
+Connect your sleep history, circadian rhythms, and physiological telemetry directly with your learning performance in the **Learning Insights** tab (accessible via the HeartPulse icon in the desktop toolbar or mobile navigation).
+
+Inspired by Dr. Piotr Woźniak's classic SleepChart in SuperMemo, Plethora modernizes sleep and circadian tracking by pairing objective sleep observations with spaced-repetition memory retention (FSRS-7), reading sessions, and study plan mastery.
+
+### Dashboard & Interactive Sleep Chart
+
+The **Sleep Chart** visualizes your sleep and study history on a unified, multi-month interactive timeline:
+
+- **Biological Wake-Date Anchoring**: Sleep episodes are anchored to the biological wake date (timezone and DST-safe), ensuring overnight sleep and daytime naps are attributed to the correct cognitive day.
+- **Sleep Stages & Naps**: Displays detailed sleep stages (Deep, REM, Light, and Awake) alongside daytime naps and sleep interruptions.
+- **Study Session Overlays**: Overlays flashcard review sessions, reading sessions, and assessment attempts directly on the timeline, showing exactly when you studied relative to your sleep blocks and circadian phase.
+- **Date Inspection & Conflict Resolution**: Click any day to inspect detailed metrics, sleep stage breakdown, source provenance, and any multi-device discrepancies.
+
+### Circadian & Sleep Intelligence
+
+Plethora analyzes sleep quality and timing without requiring clinical equipment:
+
+- **Sleep Regularity Index (SRI)**: Measures the day-to-day consistency of your sleep schedule (calculating the probability that you are in the same state—asleep vs. awake—24 hours apart). Higher regularity correlates strongly with stable cognitive performance.
+- **Borbély Two-Process Model**: Displays an exploratory, non-clinical alertness simulation combining homeostatic sleep pressure (Process S) and circadian alertness (Process C) to highlight your natural peak learning windows and circadian dips.
+- **Sleep Duration & Debt**: Tracks rolling sleep totals against your baseline to monitor acute sleep deprivation and recovery.
+- **Physiological Recovery**: Visualizes overnight Heart Rate Variability (HRV with separated RMSSD and SDNN tracking) and Resting Heart Rate (RHR) to reflect autonomic recovery and readiness.
+
+### Learning Performance & Memory Correlation
+
+Rather than assuming correlation equals causation, Plethora applies conservative statistical methods to evaluate how your sleep impacts memory retention:
+
+- **FSRS-7 Recall Residuals**: For every flashcard review, Plethora calculates `observed_recall - predicted_retrievability` chronologically prior to the rating. This isolates the physiological effect of sleep from the card's age and inherent difficulty.
+- **Response Latency**: Analyzes winsorized log-latency to measure recall speed and retrieval effort across different sleep states.
+- **Confounder-Adjusted Analysis**: Controls for time-of-day circadian rhythms (`sin`/`cos`), card difficulty, and prior 24-hour study workload using within-person multiple regression.
+- **Evidence Inspector**: Click **Inspect Evidence** on any personal pattern to inspect sample sizes, day-clustered block bootstrap confidence intervals, and Benjamini-Hochberg False Discovery Rate (FDR) control. Plethora explicitly marks associations where data is insufficient rather than presenting premature conclusions.
+- **Study Plan Health Insights Card**: Embedded health summaries appear in Study Plan Progress and Home views, showing how your sleep regularity and duration align with curriculum milestones and examination performance.
+
+### Data Sources & Wearable Connections
+
+Plethora supports a complete range of data collection options—from zero-wearable manual tracking to multi-device wearable ecosystems:
+
+- **Zero Wearable Required (Manual Logging)**: Click **Log Sleep** to record sleep by hand (bed time, wake time, quality rating, and optional stages).
+- **Interactive Sample Data**: Click **Sample Data** to explore the complete feature set using a temporary, synthetic dataset loaded into an in-memory vault without modifying your real records.
+- **File Import & Export**: Import sleep and health records from Apple Health (`export.xml`), Plethora Health JSON, or CSV spreadsheets. Export your data as standard JSON/CSV or as a passphrase-protected encrypted bundle (`.plethora-health.enc` using PBKDF2 and AES-256-GCM).
+- **Native Mobile Bridges**: On iOS, connect **Apple HealthKit**; on Android, connect **Android Health Connect** for automated, incremental background synchronization.
+- **Cloud Wearable Providers**: Direct OAuth 2.0 PKCE connectors for **Oura Ring** (Cloud API v2), **WHOOP** (Developer API v2), and **Google Health** (v4, covering Pixel Watch and Fitbit).
+- **Source Priority**: When multiple devices record the same sleep window (e.g., Apple Watch and Oura Ring), Plethora deduplicates records based on your preferred provider priority configured in Settings.
+
+### Local-First Privacy Architecture
+
+Health data is sensitive and subject to strict local-first isolation:
+
+- **Dedicated Health Vault**: Stored in a separate on-device SQLite database (`<app_data_dir>/health/health.db`), physically isolated from the main library database (`plethora.db`).
+- **Zero Cloud & AI Egress**: Health records are never included in Plethora Cloud backups, E2EE device synchronization, semantic chunk indexing, or AI/LLM prompt contexts.
+- **Safe Vault Deletion**: Delete individual entries or perform a complete vault wipe with database compaction under **Settings → Integrations → Health & Wearables**.
 
 ---
 
@@ -1118,7 +1396,7 @@ Export your data for analysis:
 
 #### Algorithm Selection
 
-Plethora schedules flashcard reviews with **FSRS-7**, the production spaced-repetition algorithm. Learning settings show FSRS-7 as the sole scheduler; legacy algorithms (Plethora Adaptive, Plethora Precision, Plethora Classic) remain compiled for research and migration but are hidden from the picker.
+Plethora schedules flashcard reviews with **FSRS-7**, the production spaced-repetition algorithm. Learning settings show FSRS-7 as the sole scheduler; legacy algorithms (SM-18, SM-20, Plethora Classic) remain compiled for research and migration but are hidden from the picker.
 
 **FSRS-7 (Production):**
 - Dual-trace memory model (slow + fast stability traces)
@@ -1161,6 +1439,18 @@ Plethora schedules flashcard reviews with **FSRS-7**, the production spaced-repe
 - If you spend less than **75%**, next interval is capped at **4 days**.
 - This prevents long-form content from being scheduled too far out after partial progress.
 - When applied, the scheduler reason includes a **Duration-aware cap** note for transparency.
+
+#### Personal Learning Coach & Optional Motivation
+
+Under **Settings → Learning → Personal Learning Coach**, configure how proactively Plethora surfaces study suggestions:
+
+- **Coach proactivity**:
+  - **Off (on-demand only)**: No proactive nudges; open suggestions manually.
+  - **Gentle (subtle daily brief)**: Light daily guidance (default).
+  - **Balanced (session & gap nudges)**: Session recommendations and knowledge-gap prompts.
+  - **Proactive (active pacing & remediation)**: Active pacing and targeted remediation suggestions.
+  - Proactive nudges are automatically suppressed during isolated exams.
+- **Optional motivation cues**: Toggle low-pressure progress reflections and consistency milestones (disabled by default).
 
 ### Review Settings
 
@@ -1485,6 +1775,17 @@ Type `#` in the Assistant (or in Flashcard Studio) to mention part of a document
 - If you have text **selected** in the document, your selection appears as the first entry — choosing it attaches exactly the selected text as context (truncated to the context budget if needed, with a notice).
 - If the document has no extractable text, the popup says so explicitly instead of showing an empty list.
 
+#### Health & Wearables Integration
+
+Manage wearable connections, data source priority, and local vault storage:
+
+1. Navigate to **Settings → Integrations → Health & Wearables**.
+2. **Local Health Vault**: Review database storage size, record counts, and last optimization date.
+3. **Connect Providers**: Connect supported native platforms (Apple HealthKit on iOS, Health Connect on Android) or cloud providers (Oura, WHOOP, Google Health).
+4. **Source Priority**: Arrange the priority order of your connected sources to control which provider takes precedence when overlapping sleep data is recorded.
+5. **Data Transfer**: Import local health files or export passphrase-encrypted `.plethora-health.enc` backups.
+6. **Wipe Vault**: Completely erase all local health and sleep records with automated SQLite compaction.
+
 #### MCP Servers
 
 **Model Context Protocol (MCP) Servers:**
@@ -1684,6 +1985,9 @@ Visualize connections between your knowledge:
 - Highlight related items
 - Export as image
 - Identify knowledge gaps
+- **Heatmap Modes**: Switch between **Default**, **Retrievability / Leech** (crimson for leeches with `4+` lapses, amber for low retrievability, emerald for healthy recall), and **Extract Density** (colored by unprocessed extract count).
+- **`Shift+Drag` Lasso-to-Queue**: Hold `Shift` and drag a marquee box over nodes on the 2D canvas to select them and **Launch Cram** or **Create Focused Assessment** from the floating action bar.
+- **Competency Evidence Inspector**: View concept mastery across five evidence dimensions (**Exposure**, **Comprehension**, **Retention**, **Application**, and **Transfer**). `Unknown` and `Insufficient evidence` states are never presented as demonstrated mastery, uncertainty reasons and local-only/AI-excluded badges are shown explicitly, and self-declared levels stay separate from verified evidence.
 
 ### RSS Reader
 
@@ -1853,6 +2157,19 @@ Generate transcripts for local video files in the Tauri desktop app.
 3. Choose a model and language
 4. Click **Generate Transcript**
 
+**Transcript-First Video Slice Extraction:**
+- Highlight any span across one or more transcript segments in YouTube or local video transcripts to reveal **Capture Video Slice `[mm:ss - mm:ss]`**, creating a timestamped video extract directly in your queue.
+
+**Instant Local Media Playback & HLS Streaming:**
+- Local audio/video files and HLS streams start playing immediately via streaming range requests without waiting for full-file buffering.
+
+### Persistent TTS PiP & Role Voices (`MiniAudioPlayer`)
+
+- **Collapsible Bottom-Right PiP**: Collapse the audio bar into a compact floating pill while reading or reviewing.
+- **Waveform Scrub & Speed (`1.0x–2.5x`)**: Click anywhere on the waveform bar to seek and cycle playback speed between `1.0x`, `1.25x`, `1.5x`, `2.0x`, and `2.5x`.
+- **Role Voices & Transition Chime**: Distinguishes **Extract** narration from **Q&A / Summary** prompts with a subtle transition chime and separate voice IDs.
+- **`[B]` Bookmark Last 30s**: Press `B` (outside text inputs) or click **[B] 30s** to capture the last 30 seconds of spoken transcript as an audio bookmark snippet.
+
 Notes:
 - Transcription runs locally on your machine
 - Requires a local file path (not available for web-only videos)
@@ -1875,6 +2192,7 @@ Notes:
 Extract text from images:
 
 **Supported Providers:**
+- Mirage Vision Engine (Local) — visual indexing across document ingestion, image occlusion, FTS5 search, and browser clips
 - GLM-OCR (Local) — multimodal OCR via llama.cpp or vLLM
 - Tesseract (Local)
 - Google Cloud Vision
@@ -1983,6 +2301,11 @@ Quick access to all commands:
 - "Create card"
 - "Open settings"
 - "Export data"
+- "Toggle Zen / Architect Density Mode" (`Ctrl/Cmd + \`)
+- "Queue Ordering: Adaptive / Strict Manual"
+- "Open Docked Q&A Creator" (`Ctrl/Cmd + Shift + Q`)
+- "Chained Cloze from Selection"
+- "Cycle Theme"
 
 ### Vimium Mode
 
@@ -2427,6 +2750,7 @@ Export your data before major changes (Settings → Backup → Export)
 | `Ctrl/Cmd + +` | Increase interface zoom (desktop, 70–150%) |
 | `Ctrl/Cmd + -` | Decrease interface zoom (desktop, 70–150%) |
 | `Ctrl/Cmd + 0` | Reset interface zoom to 100% (desktop) |
+| `Ctrl/Cmd + \` | Toggle Zen / Architect UI density mode |
 | `Ctrl/Cmd + /` | Show keyboard shortcuts |
 | `?` | Show keyboard shortcuts (no modifier) |
 
@@ -2465,6 +2789,13 @@ Export your data before major changes (Settings → Backup → Export)
 | `Ctrl/Cmd + C` | Copy selected text |
 | `Ctrl/Cmd + E` | Create extract from selection |
 | `Ctrl/Cmd + H` | Highlight selection |
+| `Ctrl/Cmd + Shift + Q` | Toggle docked Split Q&A Creator |
+| `Ctrl/Cmd + J` | Toggle selection-anchored Socratic Margin thread |
+| `C` | Create 1-keystroke Chained Cloze from selection |
+| `B` | Bookmark & extract last 30s of active TTS/audio (outside inputs) |
+| `Alt` (hold) | Ghost Context Peek inside Extract review |
+| `Shift + Wheel` | Nudge priority ±5% on SelectionActionBar priority chip |
+| `Shift + Drag` | Lasso-select nodes on 2D Knowledge Graph |
 | `Ctrl/Cmd + Scroll` | Zoom the document (toolbar controls also available) |
 | `F11` | Full screen |
 
@@ -2493,7 +2824,7 @@ A: As many as you want, but focus on quality over quantity. 10-20 well-made card
 A: 90% is the recommended default. Adjust to 85% if you have too many reviews, or 95% for critical material.
 
 **Q: Can I use Plethora for languages?**
-A: Absolutely! It's excellent for vocabulary, grammar, and sentence cards. Use cloze cards for grammar patterns.
+A: Absolutely! See the [Language Learning](#language-learning) section for the full workflow — profiles, dictionary peek, the AI tutor, shadowing/dictation/pronunciation/writing practice, media-aligned replay, and study-plan gap recommendations. It's also excellent for vocabulary, grammar, and sentence cards — use cloze cards for grammar patterns.
 
 **Q: How do I handle math equations?**
 A: Use LaTeX syntax in cards. For OCR, use Mathpix provider for best results with math content.

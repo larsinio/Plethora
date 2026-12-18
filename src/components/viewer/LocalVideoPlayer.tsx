@@ -1,3 +1,4 @@
+import { useSessionPlayback } from "../../lib/learning-runtime/useSessionSurface";
 /**
  * Local Video Player Component
  * Plays local video files with position tracking, playback speed, and keyboard shortcuts
@@ -24,7 +25,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { cn } from '../../utils';
-import { saveDocumentPosition, timePosition } from '../../api/position';
+import { getDocumentPosition, saveDocumentPosition, timePosition } from '../../api/position';
 import { useI18n } from '../../lib/i18n';
 import { getDocumentAuto, updateDocumentProgressAuto } from '../../api/documents';
 import { useToast } from '../common/Toast';
@@ -66,6 +67,7 @@ import {
 import { classifyPlaybackFailure, type PlaybackFailureInput } from "../../lib/media/errorClassification";
 import type { MediaPlaybackFailure } from "../../lib/media/types";
 import { probeMediaTransport } from "../../api/mediaCompatibility";
+import { attachMediaSource, isHlsPlaylistUrl } from "../../lib/media/hlsPlayback";
 import { formatVideoTimestamp } from "../../lib/ai/assistant/videoContextPlanner";
 
 interface LocalVideoPlayerProps {
@@ -110,6 +112,7 @@ export function LocalVideoPlayer({
   initialTranscriptSegmentId,
   onVideoContextChange,
 }: LocalVideoPlayerProps) {
+  const reportSessionPlayback = useSessionPlayback();
   const videoRef = useRef<HTMLVideoElement>(null);
   const { select: selectExtract, confirm: confirmExtractPlayback, cancel: cancelExtractPlayback } = useVideoExtractPlayback(documentId, armedExtract);
   const outputId = useId();
@@ -160,6 +163,8 @@ export function LocalVideoPlayer({
   const [sourceFailureStrategy, setSourceFailureStrategy] = useState<string | null>(null);
   const [sourceRetryNonce, setSourceRetryNonce] = useState(0);
   const artifactSwitchRef = useRef<{ time: number; wasPlaying: boolean } | null>(null);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const controlsHideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Transcript panel state
   const [showTranscript, setShowTranscript] = useState(() => {
@@ -203,6 +208,7 @@ export function LocalVideoPlayer({
   );
   const [documentFilePath, setDocumentFilePath] = useState<string | null>(null);
   const startTimeRef = useRef(0);
+  const hasAppliedInitialSeekRef = useRef(false);
   const lastSavedTimeRef = useRef(0);
   const autoSaveIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const documentIdRef = useRef(documentId);
@@ -235,12 +241,45 @@ export function LocalVideoPlayer({
   const artifactSrc =
     compatibility.state.kind === "ready" ? compatibility.state.artifactUrl : null;
   const compatibilityBusy =
-    compatibility.state.kind === "preparing" || compatibility.state.kind === "consent";
+    compatibility.state.kind === "inspecting" ||
+    compatibility.state.kind === "preparing" ||
+    compatibility.state.kind === "consent";
   const activeSource = resolvedSourceIndex !== null ? normalizedSources[resolvedSourceIndex] ?? null : null;
-  const activeSrc = artifactSrc ?? activeSource?.src ?? "";
+  const activeSrc =
+    compatibility.state.kind === "inspecting"
+      ? ""
+      : artifactSrc ?? activeSource?.src ?? "";
+  const isHlsStream = isHlsPlaylistUrl(activeSrc);
   const activeSourceStrategy = artifactSrc
     ? "media-compatibility"
     : activeSource?.strategy ?? "unresolved";
+
+  useEffect(() => {
+    if (mediaType === "audio" || !isHlsStream || !activeSrc) return;
+    const video = videoRef.current;
+    if (!video) return;
+    const switchTime = artifactSwitchRef.current?.time;
+    const initialStartPosition =
+      switchTime && switchTime > 0
+        ? switchTime
+        : typeof initialSeekTime === "number" && Number.isFinite(initialSeekTime)
+          ? initialSeekTime
+          : startTimeRef.current;
+    const attached = attachMediaSource(video, activeSrc, (detail) => {
+      console.warn("[LocalVideoPlayer] HLS playback error", detail);
+      void (async () => {
+        const recovered = await compatibility.recoverFromStreamError();
+        if (!recovered) {
+          await classifyAndSetFailure({
+            playErrorMessage: detail,
+          });
+        }
+      })();
+    }, initialStartPosition);
+    return () => {
+      attached.cleanup();
+    };
+  }, [activeSrc, initialSeekTime, isHlsStream, mediaType]);
 
   useEffect(() => {
     documentIdRef.current = documentId;
@@ -388,7 +427,7 @@ export function LocalVideoPlayer({
 
   const classifyAndSetFailure = useCallback(async (input: PlaybackFailureInput) => {
     let transport = input.transport ?? null;
-    if (!transport && activeSrc.startsWith("http://127.0.0.1:")) {
+    if (!transport && activeSrc.startsWith("http://127.0.0.1:") && !isHlsPlaylistUrl(activeSrc)) {
       try {
         transport = await probeMediaTransport(activeSrc);
       } catch {
@@ -418,16 +457,18 @@ export function LocalVideoPlayer({
     const video = videoRef.current;
     const time = currentTimeRef.current > 0
       ? currentTimeRef.current
-      : video && Number.isFinite(video.currentTime)
+      : video && Number.isFinite(video.currentTime) && video.currentTime > 0
         ? video.currentTime
         : startTimeRef.current;
-    const wasPlaying = isPlaying || Boolean(video && !video.paused);
+    const wasPlaying = Boolean(video && !video.paused);
     if (time > 0) {
       startTimeRef.current = time;
       setStartTime(time);
     }
-    artifactSwitchRef.current = { time, wasPlaying };
-  }, [artifactSrc, compatibility.state.kind, isPlaying]);
+    if (time > 0 || wasPlaying) {
+      artifactSwitchRef.current = { time, wasPlaying };
+    }
+  }, [artifactSrc, compatibility.state.kind]);
 
   useEffect(() => {
     if (compatibility.state.kind === "failed") return;
@@ -453,6 +494,7 @@ export function LocalVideoPlayer({
     setIsPlaying(false);
     setCurrentTime(0);
     currentTimeRef.current = 0;
+    hasAppliedInitialSeekRef.current = false;
     setDuration(0);
     durationRef.current = 0;
     resumePlaybackAfterFallbackRef.current = false;
@@ -610,16 +652,29 @@ export function LocalVideoPlayer({
     try {
       const doc = await getDocumentAuto(documentId);
       setDocumentFilePath(doc?.filePath ?? null);
-      const savedTime = doc?.currentPage ?? doc?.current_page ?? 0;
+      let savedTime = doc?.currentPage ?? doc?.current_page ?? 0;
+      if (savedTime < 3 && isTauri()) {
+        try {
+          const pos = await getDocumentPosition(documentId);
+          if (pos?.type === "time" && typeof pos.seconds === "number" && pos.seconds >= 3) {
+            savedTime = pos.seconds;
+          }
+        } catch {
+          // Ignore fallback position lookup failure
+        }
+      }
       if (savedTime >= 3) {
         startTimeRef.current = savedTime;
         setStartTime(savedTime);
         // Seek immediately if video is already ready
-        if (videoRef.current && videoRef.current.readyState >= 1) {
+        if (
+          videoRef.current &&
+          videoRef.current.readyState >= 1 &&
+          videoRef.current.currentTime < 1
+        ) {
           videoRef.current.currentTime = savedTime;
-        } else {
+          hasAppliedInitialSeekRef.current = true;
         }
-      } else {
       }
     } catch (error) {
       console.error('[LocalVideoPlayer] Failed to load position:', error);
@@ -711,6 +766,26 @@ export function LocalVideoPlayer({
   }, [duration, mediaType]);
 
   useEffect(() => {
+    const element = videoRef.current;
+    if (!element) return;
+    const checkpoint = async () => {
+      element.pause();
+      await savePosition(element.currentTime);
+    };
+    const playing = () => reportSessionPlayback(true, checkpoint, documentId);
+    const waiting = () => reportSessionPlayback(false, checkpoint, documentId);
+    const ended = () => reportSessionPlayback(false, checkpoint, documentId, undefined, true);
+    element.addEventListener("playing", playing);
+    element.addEventListener("ended", ended);
+    for (const event of ["waiting", "pause", "seeking"]) element.addEventListener(event, waiting);
+    return () => {
+      element.removeEventListener("playing", playing);
+      element.removeEventListener("ended", ended);
+      for (const event of ["waiting", "pause", "seeking"]) element.removeEventListener(event, waiting);
+    };
+  }, [documentId, reportSessionPlayback, savePosition]);
+
+  useEffect(() => {
     loadSavedPosition();
   }, [loadSavedPosition]);
 
@@ -793,21 +868,26 @@ export function LocalVideoPlayer({
   }, [isPlaying, savePosition]);
 
   useEffect(() => {
-    return () => {
-      // Save on unmount using the ref value (videoRef may be null by now)
+    const flushPosition = () => {
       if (documentIdRef.current && currentTimeRef.current > 0) {
-        // Use a synchronous approach for unmount to ensure it completes
         const timeToSave = Math.floor(currentTimeRef.current);
         const docId = documentIdRef.current;
-        // Avoid saving if time hasn't changed significantly
         if (Math.abs(timeToSave - lastSavedTimeRef.current) >= 1) {
-          // Fire and forget - don't await since we're in cleanup
+          lastSavedTimeRef.current = timeToSave;
           void updateDocumentProgressAuto(docId, timeToSave);
           if (isTauri()) {
             void saveDocumentPosition(docId, timePosition(timeToSave, durationRef.current));
           }
         }
       }
+    };
+
+    window.addEventListener('pagehide', flushPosition);
+    window.addEventListener('beforeunload', flushPosition);
+    return () => {
+      window.removeEventListener('pagehide', flushPosition);
+      window.removeEventListener('beforeunload', flushPosition);
+      flushPosition();
     };
   }, []); // Empty deps - only run on unmount, use refs for values
 
@@ -1114,6 +1194,67 @@ export function LocalVideoPlayer({
     }
   };
 
+  useEffect(() => {
+    const onLanguageRangeReplay = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        documentId?: string;
+        mediaId?: string;
+        startMs?: number;
+        endMs?: number;
+      }>).detail;
+      if (!detail || typeof detail.startMs !== "number" || typeof detail.endMs !== "number") return;
+      const matchesTarget = detail.documentId
+        ? detail.documentId === documentId || detail.mediaId === sourceKey
+        : Boolean(detail.mediaId && (detail.mediaId === documentId || detail.mediaId === sourceKey));
+      if (!matchesTarget) return;
+      const startSec = Math.max(0, detail.startMs / 1000);
+      const endSec = Math.max(startSec, detail.endMs / 1000);
+      resetSponsorBlockTracking(startSec);
+      if (videoRef.current) {
+        videoRef.current.currentTime = startSec;
+      }
+      setCurrentTime(startSec);
+      currentTimeRef.current = startSec;
+      if (endSec > startSec) {
+        setActiveExtractStartTime(startSec);
+        setActiveExtractEndTime(endSec);
+      } else {
+        setActiveExtractStartTime(null);
+        setActiveExtractEndTime(null);
+      }
+      void attemptPlay("language-range");
+    };
+    window.addEventListener("plethora-language-original-audio-range", onLanguageRangeReplay);
+    return () => window.removeEventListener("plethora-language-original-audio-range", onLanguageRangeReplay);
+  }, [attemptPlay, documentId, resetSponsorBlockTracking, sourceKey]);
+
+  const handlePauseFromLanguageHost = useCallback(() => {
+    videoRef.current?.pause();
+  }, []);
+
+  const captureVideoFrame = useCallback(async (): Promise<string | null> => {
+    if (mediaType === "audio") return null;
+    const video = videoRef.current;
+    if (!video || !(video instanceof HTMLVideoElement) || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      return null;
+    }
+    try {
+      const maxWidth = 960;
+      const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+      const width = Math.max(1, Math.round(video.videoWidth * scale));
+      const height = Math.max(1, Math.round(video.videoHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(video, 0, 0, width, height);
+      return canvas.toDataURL("image/jpeg", 0.85);
+    } catch {
+      return null;
+    }
+  }, [mediaType]);
+
   // Use requestVideoFrameCallback for smoother playback when available
   // Falls back to timeupdate event for older browsers
   const rafCallbackRef = useRef<number | undefined>(undefined);
@@ -1301,12 +1442,18 @@ export function LocalVideoPlayer({
   const handleLoadedMetadata = useCallback(() => {
     if (videoRef.current) {
       syncMediaDuration();
-      const seekTo = artifactSwitchRef.current?.time
-        ?? (typeof initialSeekTime === 'number' && Number.isFinite(initialSeekTime)
-          ? initialSeekTime
-          : startTimeRef.current);
-      if (seekTo > 0) {
+      const switchTime = artifactSwitchRef.current?.time;
+      const seekTo =
+        switchTime && switchTime > 0
+          ? switchTime
+          : typeof initialSeekTime === 'number' && Number.isFinite(initialSeekTime)
+            ? initialSeekTime
+            : startTimeRef.current;
+      if (seekTo > 0 && videoRef.current.currentTime < 1) {
         videoRef.current.currentTime = seekTo;
+        if (videoRef.current.currentTime >= 1) {
+          hasAppliedInitialSeekRef.current = true;
+        }
       }
       if (playbackRate !== 1) {
         videoRef.current.playbackRate = playbackRate;
@@ -1322,6 +1469,19 @@ export function LocalVideoPlayer({
     setPlayError(null);
     setSourceFailure(null);
     setSourceFailureStrategy(null);
+    if (videoRef.current && !hasAppliedInitialSeekRef.current) {
+      const switchTime = artifactSwitchRef.current?.time;
+      const seekTo =
+        switchTime && switchTime > 0
+          ? switchTime
+          : typeof initialSeekTime === 'number' && Number.isFinite(initialSeekTime)
+            ? initialSeekTime
+            : startTimeRef.current;
+      if (seekTo >= 3 && videoRef.current.currentTime < 1) {
+        videoRef.current.currentTime = seekTo;
+      }
+      hasAppliedInitialSeekRef.current = true;
+    }
     if (resumePlaybackAfterFallbackRef.current) {
       resumePlaybackAfterFallbackRef.current = false;
       void attemptPlay('fallback-resume');
@@ -1394,7 +1554,12 @@ export function LocalVideoPlayer({
       onTimeUpdate={() => {
         handleTimeUpdate();
       }}
-      onSeeked={() => handleTimeUpdate()}
+      onSeeked={() => {
+        handleTimeUpdate();
+        if (videoRef.current && documentIdRef.current) {
+          void savePosition(videoRef.current.currentTime);
+        }
+      }}
       onVolumeChange={handleVolumeChange}
       onError={handleMediaElementError}
       onEnded={() => {
@@ -1406,7 +1571,7 @@ export function LocalVideoPlayer({
   ) : (
     <video
       ref={videoRef}
-      src={activeSrc}
+      src={isHlsStream ? undefined : activeSrc}
       preload="metadata"
       playsInline
       className="w-full max-h-full bg-black cursor-pointer"
@@ -1421,7 +1586,12 @@ export function LocalVideoPlayer({
       onTimeUpdate={() => {
         handleTimeUpdate();
       }}
-      onSeeked={() => handleTimeUpdate()}
+      onSeeked={() => {
+        handleTimeUpdate();
+        if (videoRef.current && documentIdRef.current) {
+          void savePosition(videoRef.current.currentTime);
+        }
+      }}
       onVolumeChange={handleVolumeChange}
       onError={handleMediaElementError}
       onWheel={handleScroll}
@@ -1432,6 +1602,36 @@ export function LocalVideoPlayer({
       }}
     />
   );
+
+  const showControls = mediaType === "audio" || !isPlaying || controlsVisible;
+
+  const clearControlsHideTimer = useCallback(() => {
+    if (controlsHideTimeoutRef.current) {
+      clearTimeout(controlsHideTimeoutRef.current);
+      controlsHideTimeoutRef.current = null;
+    }
+  }, []);
+
+  const revealControls = useCallback(() => {
+    setControlsVisible(true);
+    clearControlsHideTimer();
+    if (mediaType === "video" && isPlaying) {
+      controlsHideTimeoutRef.current = setTimeout(() => {
+        setControlsVisible(false);
+        controlsHideTimeoutRef.current = null;
+      }, 2500);
+    }
+  }, [clearControlsHideTimer, isPlaying, mediaType]);
+
+  useEffect(() => {
+    if (mediaType === "audio" || !isPlaying) {
+      clearControlsHideTimer();
+      setControlsVisible(true);
+      return;
+    }
+    revealControls();
+    return clearControlsHideTimer;
+  }, [clearControlsHideTimer, isPlaying, mediaType, revealControls]);
 
   const autoInProgress = transcriptionStatus === "queued" || transcriptionStatus === "processing";
   const autoFailed = transcriptionStatus === "failed";
@@ -1452,9 +1652,17 @@ export function LocalVideoPlayer({
         className={cn(
           "relative flex flex-col rounded-lg overflow-hidden flex-shrink-0",
           mediaType === "audio" ? "bg-background" : "bg-black",
-          transcriptLayout === 'side' && showTranscript ? "h-full" : "w-full"
+          transcriptLayout === 'side' && showTranscript ? "h-full" : "w-full",
+          mediaType === "video" && isPlaying && !showControls && "cursor-none"
         )}
         style={transcriptLayout === 'side' && showTranscript ? { flex: 1 } : undefined}
+        onMouseMove={revealControls}
+        onMouseLeave={() => {
+          if (mediaType === "video" && isPlaying) {
+            clearControlsHideTimer();
+            setControlsVisible(false);
+          }
+        }}
         onClick={(e) => {
           const target = e.target as Element | null;
           if (target?.closest?.('[data-local-video-controls="true"]')) return;
@@ -1619,18 +1827,19 @@ export function LocalVideoPlayer({
         {/* Controls Overlay */}
         <div
           className={cn(
-            "absolute inset-0 flex flex-col justify-between opacity-100 transition-opacity px-4 pt-4 pb-6 z-20 pointer-events-none",
+            "absolute inset-0 flex flex-col justify-between transition-opacity duration-200 px-4 pt-4 pb-6 z-20 pointer-events-none",
+            showControls ? "opacity-100" : "opacity-0",
             mediaType === "audio"
               ? "bg-gradient-to-b from-background/80 via-transparent to-background/80"
               : "bg-gradient-to-b from-black/30 via-transparent to-black/50"
           )}
         >
-          <div
-            className="pointer-events-auto flex h-full flex-col justify-between"
-            data-local-video-controls="true"
-          >
+          <div className="flex h-full flex-col justify-between pointer-events-none">
         {/* Top Controls */}
-        <div className="flex items-center justify-between">
+        <div
+          className={cn("flex items-center justify-between", showControls ? "pointer-events-auto" : "pointer-events-none")}
+          data-local-video-controls="true"
+        >
           <div className={cn("text-sm truncate", mediaType === "audio" ? "text-foreground" : "text-white")}>
             {title || (mediaType === "audio" ? t("viewer.audio") : t("viewer.video"))}
           </div>
@@ -1646,7 +1855,10 @@ export function LocalVideoPlayer({
         </div>
 
         {/* Center Controls */}
-        <div className="flex items-center justify-center gap-4">
+        <div
+          className={cn("flex items-center justify-center gap-4", showControls ? "pointer-events-auto" : "pointer-events-none")}
+          data-local-video-controls="true"
+        >
           <button
             onClick={() => seekRelative(-10)}
             className="p-2 hover:bg-white/20 rounded-full transition-colors"
@@ -1693,7 +1905,10 @@ export function LocalVideoPlayer({
         </div>
 
         {/* Bottom Controls */}
-        <div className="space-y-2">
+        <div
+          className={cn("space-y-2", showControls ? "pointer-events-auto" : "pointer-events-none")}
+          data-local-video-controls="true"
+        >
           {/* Progress Bar */}
           <div
             className="w-full h-1 bg-white/30 rounded-full cursor-pointer group"
@@ -1928,6 +2143,7 @@ export function LocalVideoPlayer({
                 <TranscriptSync
                   segments={transcriptSegments}
                   currentTime={currentTime}
+                  documentId={documentId}
                   onSeek={handleSeek}
                   className="h-full"
                   highlightQuery={initialTranscriptHighlightQuery}
@@ -1950,6 +2166,11 @@ export function LocalVideoPlayer({
           segments={transcriptSegments}
           currentTime={currentTime}
           onSeek={handleSeek}
+          onPause={handlePauseFromLanguageHost}
+          onPlaybackRateChange={changePlaybackRate}
+          playbackRate={playbackRate}
+          frameCaptureAvailable={mediaType !== "audio"}
+          onCaptureFrame={mediaType !== "audio" ? captureVideoFrame : undefined}
         />
       )}
 

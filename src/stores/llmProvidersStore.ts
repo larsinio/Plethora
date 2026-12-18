@@ -3,12 +3,73 @@ import { persist } from 'zustand/middleware';
 import { generateId } from '../utils/id';
 import type { ModelInfo } from '../api/llm';
 import type { ContextWindowPreset } from '../api/llm/policy';
-import { providerAllowsKeylessAccess } from '../utils/llmProviderUtils';
-import { invokeCommand, isTauri } from '../lib/tauri';
+import { isSubscriptionProvider, providerAllowsKeylessAccess, type ConfiguredLLMProvider, type SubscriptionProvider } from '../utils/llmProviderUtils';
+import { invokeCommand, isNativeMobile, isTauri } from '../lib/tauri';
+import { vaultGetSecret, vaultSetSecret } from '../lib/secureVault';
+
+const LLM_KEYS_VAULT_ACCOUNT = 'llm-providers-keys';
+let vaultBackedKeys = false;
+
+async function persistProviderKeysToVault(providers: LLMProviderConfig[]): Promise<void> {
+  if (!isTauri()) return;
+  const keyMap: Record<string, string> = {};
+  for (const p of providers) {
+    if (!isSubscriptionProvider(p.provider) && p.apiKey?.trim()) {
+      keyMap[p.id] = p.apiKey;
+    }
+  }
+  const ok = await vaultSetSecret(LLM_KEYS_VAULT_ACCOUNT, JSON.stringify(keyMap));
+  if (ok) {
+    vaultBackedKeys = true;
+    // Trigger re-persist so localStorage strips plaintext keys.
+    useLLMProvidersStore.setState((s) => ({ providers: [...s.providers] }));
+  }
+}
+
+async function hydrateProviderKeysFromVault(legacyProviders: LLMProviderConfig[]): Promise<void> {
+  if (!isTauri()) return;
+  const raw = await vaultGetSecret(LLM_KEYS_VAULT_ACCOUNT);
+  let vaulted: Record<string, string> = {};
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        vaulted = parsed as Record<string, string>;
+        vaultBackedKeys = true;
+      }
+    } catch {
+      // Ignore corrupt vault payload
+    }
+  }
+  let migrated = false;
+  for (const p of legacyProviders) {
+    if (!isSubscriptionProvider(p.provider) && p.apiKey?.trim() && !vaulted[p.id]) {
+      vaulted[p.id] = p.apiKey;
+      migrated = true;
+    }
+  }
+  if (migrated) {
+    const ok = await vaultSetSecret(LLM_KEYS_VAULT_ACCOUNT, JSON.stringify(vaulted));
+    if (ok) vaultBackedKeys = true;
+  }
+  if (Object.keys(vaulted).length > 0) {
+    useLLMProvidersStore.setState((state) => {
+      const next = state.providers.flatMap((p) => {
+        if (isSubscriptionProvider(p.provider)) return [p];
+        const key = vaulted[p.id] || p.apiKey;
+        return providerAllowsKeylessAccess(p.provider, p.baseUrl) || key?.trim()
+          ? [{ ...p, apiKey: key }]
+          : [];
+      });
+      void syncPrimaryProviderToNativeAI(next);
+      return { providers: next };
+    });
+  }
+}
 
 export interface LLMProviderConfig {
   id: string;
-  provider: 'openai' | 'anthropic' | 'gemini' | 'deepseek' | 'ollama' | 'openrouter';
+  provider: ConfiguredLLMProvider;
   name: string;
   apiKey: string;
   baseUrl?: string;
@@ -28,12 +89,15 @@ export interface LLMProviderConfig {
 
 interface LLMProvidersState {
   providers: LLMProviderConfig[];
+  defaultSubscription?: SubscriptionProvider;
+  diagramSubscription?: SubscriptionProvider;
+  diagramSubscriptionModel?: string;
   addProvider: (provider: Omit<LLMProviderConfig, 'id'>) => Promise<boolean>;
   updateProvider: (id: string, updates: Partial<LLMProviderConfig>) => Promise<boolean>;
   removeProvider: (id: string) => void;
   getProvider: (id: string) => LLMProviderConfig | undefined;
   getEnabledProviders: () => LLMProviderConfig[];
-  getProvidersByType: (type: 'openai' | 'anthropic' | 'gemini' | 'deepseek' | 'ollama' | 'openrouter') => LLMProviderConfig[];
+  getProvidersByType: (type: ConfiguredLLMProvider) => LLMProviderConfig[];
 }
 
 export async function syncPrimaryProviderToNativeAI(
@@ -46,12 +110,12 @@ export async function syncPrimaryProviderToNativeAI(
   // accurate error toast instead of claiming success.
   if (typeof window === 'undefined' || !isTauri()) return true;
 
-  const provider = providers.find((candidate) => candidate.enabled);
+  const provider = providers.find((candidate) => candidate.enabled && !isSubscriptionProvider(candidate.provider));
   // Gemini's API is not OpenAI-compatible with the native AI provider enum
   // used by flashcard generation, Q&A, and summarization, so it stays on the
   // assistant chat path (commands/llm.rs). DeepSeek is OpenAI-compatible and
   // syncs into the native enum through its own provider variant and base URL.
-  if (!provider || provider.provider === 'gemini') return true;
+  if (!provider || provider.provider === 'gemini' || isSubscriptionProvider(provider.provider)) return true;
 
   let succeeded = true;
   try {
@@ -130,8 +194,10 @@ export async function syncPrimaryProviderToNativeAI(
   return succeeded;
 }
 
+type SavedProviders = Pick<LLMProvidersState, "providers" | "defaultSubscription" | "diagramSubscription" | "diagramSubscriptionModel">;
+
 export const useLLMProvidersStore = create<LLMProvidersState>()(
-  persist(
+  persist<LLMProvidersState, [], [], SavedProviders>(
     (set, get) => ({
       providers: [],
 
@@ -145,7 +211,9 @@ export const useLLMProvidersStore = create<LLMProvidersState>()(
         set((state) => ({
           providers: [...state.providers, newProvider],
         }));
-        return syncPrimaryProviderToNativeAI(get().providers);
+        const all = get().providers;
+        void persistProviderKeysToVault(all);
+        return syncPrimaryProviderToNativeAI(all);
       },
 
       updateProvider: (id, updates) => {
@@ -154,14 +222,18 @@ export const useLLMProvidersStore = create<LLMProvidersState>()(
             p.id === id ? { ...p, ...updates } : p
           ),
         }));
-        return syncPrimaryProviderToNativeAI(get().providers);
+        const all = get().providers;
+        void persistProviderKeysToVault(all);
+        return syncPrimaryProviderToNativeAI(all);
       },
 
       removeProvider: (id) => {
         set((state) => ({
           providers: state.providers.filter((p) => p.id !== id),
         }));
-        void syncPrimaryProviderToNativeAI(get().providers);
+        const all = get().providers;
+        void persistProviderKeysToVault(all);
+        void syncPrimaryProviderToNativeAI(all);
       },
 
       getProvider: (id) => {
@@ -181,7 +253,7 @@ export const useLLMProvidersStore = create<LLMProvidersState>()(
       name: 'llm-providers-storage',
       version: 1,
       migrate: (persisted: unknown, version: number) => {
-        const state = persisted as LLMProvidersState;
+        const state = persisted as SavedProviders;
         if (!state?.providers) return state;
         if (version < 1) {
           state.providers = state.providers.map((provider) => {
@@ -200,26 +272,36 @@ export const useLLMProvidersStore = create<LLMProvidersState>()(
       // Persist API keys in localStorage for now
       // TODO: Implement proper encryption or use system keychain
       partialize: (state) => ({
-        providers: state.providers,
+        providers: (vaultBackedKeys || isNativeMobile())
+          ? state.providers.map((p) => (p.apiKey ? { ...p, apiKey: '' } : p))
+          : state.providers,
+        defaultSubscription: state.defaultSubscription,
+        diagramSubscription: state.diagramSubscription,
+        diagramSubscriptionModel: state.diagramSubscriptionModel,
       }),
       // Clean up providers with empty API keys on hydration using merge
       // This prevents infinite loops caused by mutating state in onRehydrateStorage
       merge: (persistedState, currentState) => {
-        const persisted = persistedState as Partial<LLMProvidersState> | undefined;
+        const persisted = persistedState as SavedProviders | undefined;
         if (!persisted || !persisted.providers) {
           return currentState;
         }
-        // Remove providers with empty API keys only when the configured endpoint really requires one.
-        const cleanedProviders = persisted.providers.filter((p) =>
-          providerAllowsKeylessAccess(p.provider, p.baseUrl) || (p.apiKey ? p.apiKey.trim().length > 0 : false)
-        );
-        const removed = persisted.providers.length - cleanedProviders.length;
-        if (removed > 0) {
-        }
+        // Remove providers with empty API keys only when the configured endpoint really requires one
+        // (on Tauri, keys may live in OS secure storage and hydrate asynchronously).
+        const cleanedProviders = persisted.providers.flatMap((p) => {
+          if (isSubscriptionProvider(p.provider)) {
+            return isTauri() && p.model ? [{ ...p, apiKey: "", baseUrl: undefined }] : [];
+          }
+          return isTauri() || providerAllowsKeylessAccess(p.provider, p.baseUrl) || p.apiKey?.trim() ? [p] : [];
+        });
         void syncPrimaryProviderToNativeAI(cleanedProviders);
+        void hydrateProviderKeysFromVault(cleanedProviders);
         return {
           ...currentState,
           providers: cleanedProviders,
+          defaultSubscription: persisted.defaultSubscription,
+          diagramSubscription: persisted.diagramSubscription,
+          diagramSubscriptionModel: persisted.diagramSubscriptionModel,
         };
       },
     }

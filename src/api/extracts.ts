@@ -1,5 +1,6 @@
 import { invokeCommand } from "../lib/tauri";
 import type { SelectionContext } from "../types/selection";
+import type { PdfAnnotationPatch } from "../lib/pdf/annotationModel";
 
 export interface Extract {
   id: string;
@@ -174,6 +175,24 @@ export async function createExtract(input: CreateExtractInput): Promise<Extract>
   if (normalized.document_id) {
     void patchDocumentExtractCount(normalized.document_id, 1);
   }
+  try {
+    const [{ emitLearningEvent }, { useLearningSessionStore }] = await Promise.all([
+      import("../lib/learning-events/learningEventBus"),
+      import("../stores/learningSessionStore"),
+    ]);
+    emitLearningEvent({
+      idempotencyKey: `extract_created:${normalized.id}`,
+      eventType: "extract_created",
+      surface: "reader",
+      sessionId: useLearningSessionStore.getState().activeSession?.id ?? null,
+      entityKind: "extract",
+      entityId: normalized.id,
+      documentId: normalized.document_id ?? null,
+      payload: { origin: "user" },
+    });
+  } catch {
+    // ignore non-critical event emission errors
+  }
   return normalized;
 }
 
@@ -184,6 +203,7 @@ export async function updateExtract(input: UpdateExtractInput): Promise<Extract>
   const extract = await invokeCommand<Extract>("update_extract", {
     id: input.id,
     content: input.content,
+    htmlContent: input.html_content,
     note: input.note,
     tags: input.tags,
     category: input.category,
@@ -194,6 +214,10 @@ export async function updateExtract(input: UpdateExtractInput): Promise<Extract>
   });
   const normalized = normalizeExtract(extract);
   return normalized;
+}
+
+export async function updatePdfAnnotation(patch: PdfAnnotationPatch): Promise<Extract> {
+  return normalizeExtract(await invokeCommand<Extract>("update_pdf_annotation", { patch }));
 }
 
 /**

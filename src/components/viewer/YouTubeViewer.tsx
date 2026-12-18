@@ -1,3 +1,4 @@
+import { useSessionPlayback } from "../../lib/learning-runtime/useSessionSurface";
 /**
  * YouTube Viewer Component
  * Displays YouTube videos with synchronized transcript and SponsorBlock integration
@@ -186,6 +187,8 @@ export function YouTubeViewer({
   const mobileSplitStartPctRef = useRef(mobileVideoHeightPct);
   const [transcript, setTranscript] = useState<TranscriptSegment[]>([]);
   const [isLoadingTranscript, setIsLoadingTranscript] = useState(false);
+  const [captionImportError, setCaptionImportError] = useState<string | null>(null);
+  const [captionLanguage, setCaptionLanguage] = useState("");
   const [transcriptError, setTranscriptError] = useState<string | null>(null);
   // Initialize startTime from initialSeekTime to ensure YouTube player starts at correct position
   const [startTime, setStartTime] = useState(() => {
@@ -629,45 +632,11 @@ export function YouTubeViewer({
     setIsLoadingTranscript(true);
     setTranscriptError(null);
     try {
-      let segments: TranscriptSegment[] = [];
-      let fetchedDuration = 0;
-
-      if (isTauri() && !isNativeMobile()) {
-        // Use Tauri backend for desktop app
-        const transcriptData = await invoke<RawTranscriptSegment[] | null>(
-          "get_youtube_transcript_by_id",
-          { videoId: normalizedVideoId, documentId, forceRefresh }
-        );
-
-        if (!transcriptData || !Array.isArray(transcriptData)) {
-          setTranscript([]);
-          onTranscriptLoadRef.current?.([]);
-          onTranscriptSearchStateChangeRef.current?.({
-            available: false,
-            query: effectiveTranscriptSearchQuery,
-            totalMatches: 0,
-            activeMatchIndex: -1,
-            activeSegmentId: null,
-          });
-          return;
-        }
-
-        segments = toTranscriptSegments(transcriptData);
-        fetchedDuration = segments[segments.length - 1]?.end || 0;
-      } else {
-        // Use web API for browser app
-        const { resolveTranscript } = await import("../../lib/transcript/sourceChain");
-        const result = await resolveTranscript(normalizedVideoId, undefined, { documentId, forceRefresh });
-
-        segments = toTranscriptSegments(result.segments);
-        fetchedDuration = segments[segments.length - 1]?.end || 0;
-      }
-
+      const { resolveTranscript } = await import("../../lib/transcript/sourceChain");
+      const result = await resolveTranscript(normalizedVideoId, undefined, { documentId, forceRefresh });
       if (generation !== transcriptGenerationRef.current) return;
-      await invoke("save_youtube_transcript_segments", { videoId: normalizedVideoId, documentId,
-        segments: segments.map((segment) => ({ ...segment, duration: segment.end - segment.start })),
-      });
-      if (generation !== transcriptGenerationRef.current) return;
+      const segments = toTranscriptSegments(result.segments);
+      const fetchedDuration = segments[segments.length - 1]?.end || 0;
       transcriptStatusRef.current?.(segments.length ? "ready-full" : "unavailable");
       setTranscript(segments);
       setDuration(fetchedDuration);
@@ -677,10 +646,9 @@ export function YouTubeViewer({
       onLoad?.({ duration: fetchedDuration, title: titleRef.current || "" });
     } catch (error) {
       if (generation !== transcriptGenerationRef.current) return;
-      transcriptStatusRef.current?.("failed");
-      console.error("Transcript not available:", error);
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      setTranscriptError(errorMsg);
+      const unavailable = String(error).includes("No local transcript");
+      transcriptStatusRef.current?.(unavailable ? "unavailable" : "failed");
+      setTranscriptError(unavailable ? "" : String(error));
       setTranscript([]);
       onTranscriptLoadRef.current?.([]);
       onTranscriptSearchStateChangeRef.current?.({
@@ -1065,6 +1033,45 @@ export function YouTubeViewer({
     return () => window.removeEventListener("plethora:assistant-seek", seek);
   }, [documentId, handleSeek]);
 
+  useEffect(() => {
+    const onLanguageRangeReplay = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        documentId?: string;
+        mediaId?: string;
+        startMs?: number;
+        endMs?: number;
+      }>).detail;
+      if (!detail || typeof detail.startMs !== "number" || typeof detail.endMs !== "number") return;
+      const matchesTarget = detail.documentId
+        ? detail.documentId === documentId || detail.mediaId === normalizedVideoId
+        : Boolean(detail.mediaId && (detail.mediaId === normalizedVideoId || detail.mediaId === documentId));
+      if (!matchesTarget) return;
+      const startSec = Math.max(0, detail.startMs / 1000);
+      const endSec = Math.max(startSec, detail.endMs / 1000);
+      handleSeek(startSec, endSec > startSec ? endSec : undefined);
+    };
+    window.addEventListener("plethora-language-original-audio-range", onLanguageRangeReplay);
+    return () => window.removeEventListener("plethora-language-original-audio-range", onLanguageRangeReplay);
+  }, [documentId, handleSeek, normalizedVideoId]);
+
+  const handlePauseFromLanguageHost = useCallback(() => {
+    try {
+      playerRef.current?.pauseVideo?.();
+    } catch {
+      // Ignore cross-origin / unready player errors.
+    }
+  }, []);
+
+  const handlePlaybackRateFromLanguageHost = useCallback((rate: number) => {
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    setPlaybackRate(rate);
+    try {
+      playerRef.current?.setPlaybackRate?.(rate);
+    } catch {
+      // Ignore cross-origin / unready player errors.
+    }
+  }, []);
+
 
   // Format time for display
   const formatTime = (seconds: number) => {
@@ -1213,12 +1220,18 @@ export function YouTubeViewer({
     if (Number.isFinite(rate) && rate > 0) setPlaybackRate(rate);
   };
 
+  const reportSessionPlayback = useSessionPlayback();
   const onPlayerStateChange = (event: any) => {
     if (event.data === 1 && GLOBAL_AUDIO_PLAYBACK_ENABLED && !outputLease.current?.isCurrent()) {
       event.target.pauseVideo();
       void requestVideoPlayback(event.target);
       return;
     }
+    reportSessionPlayback(event.data === 1, async () => {
+      const position = await event.target.getCurrentTime();
+      await event.target.pauseVideo();
+      if (Number.isFinite(position)) await saveCurrentPosition(position);
+    }, documentIdRef.current ?? undefined, undefined, event.data === 0);
     // Player states: -1 (unstarted), 0 (ended), 1 (playing), 2 (paused), 3 (buffering), 5 (video cued)
     setIsPlaying(event.data === 1);
     
@@ -1615,6 +1628,10 @@ export function YouTubeViewer({
           segments={transcript}
           currentTime={currentTime}
           onSeek={handleSeek}
+          onPause={handlePauseFromLanguageHost}
+          onPlaybackRateChange={handlePlaybackRateFromLanguageHost}
+          playbackRate={playbackRate}
+          frameCaptureAvailable={false}
         />
       )}
 
@@ -1758,6 +1775,33 @@ export function YouTubeViewer({
 
           {/* Transcript panel - fills available space */}
           {showTranscript && (
+            <details className="shrink-0 px-3 py-1 text-sm border-b border-border">
+              <summary className="cursor-pointer py-2">{t("viewer.importCaptions")}</summary>
+              <div className="flex flex-wrap items-center gap-2 pb-2">
+                <input className="w-28 rounded bg-muted px-2 py-1" maxLength={35}
+                  aria-label={t("viewer.captionLanguage")} placeholder={t("viewer.captionLanguage")}
+                  value={captionLanguage} onChange={(event) => setCaptionLanguage(event.target.value)} />
+                <input type="file" accept=".srt,.vtt,.txt" className="max-w-full"
+                  aria-label={t("viewer.importCaptions")}
+                  onChange={async (event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (!file || !normalizedVideoId || !window.confirm(t("viewer.confirmCaptionRights"))) return;
+                    const generation = transcriptGenerationRef.current;
+                    setCaptionImportError(null);
+                    try {
+                      const { importLocalCaptions } = await import("../../lib/transcript/sourceChain");
+                      await importLocalCaptions(normalizedVideoId, documentId, file, captionLanguage, true);
+                      if (generation === transcriptGenerationRef.current) await loadTranscript();
+                    } catch (error) {
+                      if (generation === transcriptGenerationRef.current) setCaptionImportError(String(error));
+                    }
+                  }} />
+                {captionImportError && <p role="alert">{captionImportError}</p>}
+              </div>
+            </details>
+          )}
+          {showTranscript && (
             <div className="flex-1 min-h-0 overflow-hidden">
               {isLoadingTranscript ? (
                 <div className="flex items-center justify-center h-full text-muted-foreground">
@@ -1772,11 +1816,6 @@ export function YouTubeViewer({
                     <Warning className="w-8 h-8 text-yellow-500 mx-auto mb-3" />
                     <h3 className="text-sm font-medium text-foreground mb-2">{t("viewer.transcriptUnavailable")}</h3>
                     <p className="text-xs text-muted-foreground">{transcriptError}</p>
-                    {!isTauri() && (
-                      <p className="text-xs text-muted-foreground mt-2">
-                        {t("viewer.transcriptRequiresApi")}
-                      </p>
-                    )}
                   </div>
                 </div>
               ) : transcript.length === 0 ? (

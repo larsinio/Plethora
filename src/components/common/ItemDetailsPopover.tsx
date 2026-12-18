@@ -459,9 +459,23 @@ export function ItemDetailsPopover({
     try {
       const rawDoc = details.raw as unknown as import("../../types/document").Document | null;
       if (!rawDoc) throw new Error("Document details not loaded yet");
-      await updateDocument(target.id, { ...rawDoc, intervalModifier: rounded });
-      setDetails((prev) => ({ ...prev, intervalModifier: rounded }));
-      setLocalModifier(rounded.toFixed(1));
+      const saved = await updateDocument(target.id, { ...rawDoc, intervalModifier: rounded });
+      const persistedModifier =
+        typeof saved?.intervalModifier === "number" && Number.isFinite(saved.intervalModifier)
+          ? saved.intervalModifier
+          : rounded;
+      setDetails((prev) => ({
+        ...prev,
+        intervalModifier: persistedModifier,
+        raw: saved ? (saved as unknown as Record<string, unknown>) : prev.raw,
+      }));
+      setLocalModifier(persistedModifier.toFixed(1));
+      void import("../../stores/documentStore").then(({ useDocumentStore }) => {
+        useDocumentStore.getState().updateDocument(target.id, {
+          intervalModifier: persistedModifier,
+          dateModified: saved?.dateModified ?? rawDoc.dateModified,
+        });
+      });
       toast.success(t("itemDetails.modifierSaved") || "Interval modifier saved");
     } catch (err) {
       console.error("Failed to save interval modifier", err);
@@ -637,43 +651,7 @@ export function ItemDetailsPopover({
               </div>
             </div>
 
-            {target.type === "document" && details.intervalModifier != null && (
-              <div className="space-y-1.5">
-                <div className="text-xs text-muted-foreground">Interval Modifier</div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min="0.1"
-                    max="5.0"
-                    step="0.1"
-                    value={localModifier}
-                    onChange={(e) => setLocalModifier(e.target.value)}
-                    onBlur={() => void handleSaveModifier()}
-                    onKeyDown={(e) => { if (e.key === "Enter") void handleSaveModifier(); }}
-                    disabled={isSavingModifier}
-                    className="w-20 px-2 py-1 text-xs rounded border border-border bg-background focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
-                  />
-                  <span className="text-xs text-muted-foreground">x</span>
-                  {isSavingModifier && <CircleNotch className="w-3 h-3 animate-spin text-muted-foreground" />}
-                  {parseFloat(localModifier) !== 1.0 && (
-                    <button
-                      type="button"
-                      onClick={() => { setLocalModifier("1.0"); void handleSaveModifier(1.0); }}
-                      className="text-[10px] text-muted-foreground hover:text-foreground underline"
-                    >
-                      Reset
-                    </button>
-                  )}
-                </div>
-                {(() => {
-                  const v = parseFloat(localModifier);
-                  if (!Number.isNaN(v) && (v <= 0.3 || v >= 3.0)) {
-                    return <div className="text-[10px] text-amber-500">Extreme value — intervals will be significantly {v < 1 ? "shorter" : "longer"}</div>;
-                  }
-                  return null;
-                })()}
-              </div>
-            )}
+            {/* Document interval modifier retired: documents use Reading Continuation */}
 
             {details.firstReviewedAt && (
               <div className="text-xs">

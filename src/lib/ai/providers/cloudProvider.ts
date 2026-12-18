@@ -20,7 +20,7 @@ import {
 } from "../../../api/llm";
 import { useLLMProvidersStore, type LLMProviderConfig } from "../../../stores/llmProvidersStore";
 import { resolveRequestPolicy } from "../../../api/llm/policy";
-import { providerAllowsKeylessAccess } from "../../../utils/llmProviderUtils";
+import { isSubscriptionProvider, providerAllowsKeylessAccess } from "../../../utils/llmProviderUtils";
 import { AIError, aiErrorFromCloud } from "../errors";
 import type {
   AIModelCapabilities,
@@ -43,7 +43,34 @@ const VISION_CAPABLE_PROVIDERS = new Set<CloudLLMProviderName>([
 /** Heuristic: does the configured model name advertise reasoning output? */
 export function cloudModelSupportsReasoning(model: string | undefined): boolean {
   if (!model) return false;
-  return /(?:^|[^a-z0-9])(?:o1|o3|o4|r1)(?:[^a-z0-9]|$)|reasoner|thinking/i.test(model);
+  return /(?:^|[^a-z0-9])(?:o1|o3|o4|r1|hy4)(?:[^a-z0-9]|$)|reasoner|thinking|hydrogen|gemini-(?:2\.5|3|4)/i.test(model);
+}
+
+function buildCloudRequestPolicy(
+  config: LLMProviderConfig | null,
+  maxOutputOverride?: number
+) {
+  const isOllama = config?.provider === "ollama";
+  const isCloudReasoning =
+    !!config &&
+    !isOllama &&
+    (config.modelPricing?.[config.model]?.reasoning ?? cloudModelSupportsReasoning(config.model));
+  const providerMaxOutput =
+    config && isCloudReasoning
+      ? Math.max(config.maxTokens ?? 0, 32768)
+      : config?.maxTokens;
+  return resolveRequestPolicy({
+    provider: config?.provider,
+    providerMaxOutput,
+    maxOutputOverride,
+    // Match capabilitiesFromCloudConfig: non-Ollama cloud endpoints default to
+    // 128k context unless the user explicitly configured a smaller window.
+    providerContextTokens:
+      config?.contextWindowTokens ?? (config && !isOllama ? 128000 : undefined),
+    perModelOverride: config?.modelContextWindows?.[config.model],
+    autoPreset: isOllama ? config?.contextWindowPreset === "auto" : false,
+    applyOllamaDefaultGuard: isOllama,
+  });
 }
 
 /**
@@ -52,14 +79,19 @@ export function cloudModelSupportsReasoning(model: string | undefined): boolean 
  * configured at all.
  */
 export function getActiveCloudConfig(): LLMProviderConfig | null {
-  const found = useLLMProvidersStore
-    .getState()
-    .providers.find(
+  const { providers } = useLLMProvidersStore.getState();
+  const found = providers.find(
       (p) =>
-        p.enabled &&
+        p.enabled && !isSubscriptionProvider(p.provider) &&
         ((p.apiKey ?? "").trim().length > 0 || providerAllowsKeylessAccess(p.provider, p.baseUrl))
     );
   return found ?? null;
+}
+
+/** Plans are available only for explicitly initiated chat, not background AI tasks. */
+export function getActiveConversationCloudConfig(): LLMProviderConfig | null {
+  const { providers, defaultSubscription } = useLLMProvidersStore.getState();
+  return providers.find(p => p.enabled && p.provider === defaultSubscription) ?? getActiveCloudConfig();
 }
 
 /** Map a provider-registry row onto the neutral capability contract. */
@@ -100,7 +132,7 @@ export function capabilitiesFromCloudConfig(
       config.provider === "ollama"
         ? (config.contextWindowTokens ?? 8192)
         : 128000,
-    streaming: true,
+    streaming: !isSubscriptionProvider(config.provider) || config.provider === "chatgpt-plan",
     prefixCaching: config.provider === "anthropic" || config.provider === "deepseek",
     offlineAvailable: config.provider === "ollama",
     downloadState: "not-applicable",
@@ -119,9 +151,11 @@ export class CloudProvider implements AIProvider {
   protected readonly transport: CloudProviderTransport;
   /** Frozen config when constructed pinned (PinnedCloudProvider). */
   protected readonly pinnedConfig?: LLMProviderConfig;
+  protected readonly pinnedLocalJsonStream: boolean;
 
-  constructor(transport: CloudProviderTransport = {}, pinnedConfig?: LLMProviderConfig) {
+  constructor(transport: CloudProviderTransport = {}, pinnedConfig?: LLMProviderConfig, pinnedLocalJsonStream = false) {
     this.pinnedConfig = pinnedConfig;
+    this.pinnedLocalJsonStream = pinnedLocalJsonStream;
     this.transport = {
       chat: transport.chat ?? ((request) => chatWithLLM(request)),
       streamChat: transport.streamChat ?? streamChatWithLLM,
@@ -149,15 +183,7 @@ export class CloudProvider implements AIProvider {
   }
 
   getRequestPolicy() {
-    const config = this.activeConfig();
-    return resolveRequestPolicy({
-      provider: config?.provider,
-      providerMaxOutput: config?.maxTokens,
-      providerContextTokens: config?.contextWindowTokens,
-      perModelOverride: config?.modelContextWindows?.[config.model],
-      autoPreset: config?.contextWindowPreset === "auto",
-      applyOllamaDefaultGuard: config?.provider === "ollama",
-    });
+    return buildCloudRequestPolicy(this.activeConfig());
   }
 
   sendsTextOffDevice(): boolean {
@@ -190,18 +216,10 @@ export class CloudProvider implements AIProvider {
       apiKey: config.apiKey || undefined,
       baseUrl: config.baseUrl,
       taskManagedRecovery: req.taskManagedRecovery,
-      policy: resolveRequestPolicy({
-        provider: config.provider,
-        providerMaxOutput: config.maxTokens,
-        maxOutputOverride: req.maxOutputTokens ?? config.maxTokens,
-        providerContextTokens: config.contextWindowTokens,
-        perModelOverride: config.modelContextWindows?.[config.model],
-        autoPreset: config.contextWindowPreset === "auto",
-        applyOllamaDefaultGuard: config.provider === "ollama",
-      }),
+      policy: buildCloudRequestPolicy(config, req.maxOutputTokens ?? config.maxTokens),
     };
 
-    if (opts.stream === false || (opts.stream !== true && !opts.onChunk)) {
+    if (!this.pinnedLocalJsonStream && (opts.stream === false || (opts.stream !== true && !opts.onChunk))) {
       // Non-streaming path (chat command) — still emitted whole to onChunk so
       // UI consumers see a uniform stream.
       try {
@@ -232,6 +250,8 @@ export class CloudProvider implements AIProvider {
     // Streaming path.
     let text = "";
     let finishReason: string | undefined;
+    let responseKind: LLMResponse["responseKind"];
+    let usage: LLMResponse["usage"];
     let aborted = false;
     let streamError: string | null = null;
     const signal = opts.signal;
@@ -247,7 +267,12 @@ export class CloudProvider implements AIProvider {
     signal?.addEventListener("abort", cancel, { once: true });
 
     try {
-      await this.transport.streamChat!(request, {
+      await this.transport.streamChat!({
+        ...request,
+        requestId: req.requestId,
+        ...(this.pinnedLocalJsonStream ? { pinEndpoint: true, ollamaFigureJson: true } : {}),
+      }, {
+        signal,
         onChunk: (chunk) => {
           if (aborted || signal?.aborted) return;
           text += chunk;
@@ -255,6 +280,8 @@ export class CloudProvider implements AIProvider {
         },
         onDone: (info) => {
           if (info?.finishReason) finishReason = info.finishReason;
+          responseKind = info?.responseKind;
+          usage = info?.usage;
         },
         onError: (error) => {
           streamError = error;
@@ -280,7 +307,14 @@ export class CloudProvider implements AIProvider {
       requestId: req.requestId,
       text,
       finishReason,
+      responseKind,
       baseModelName: config.model,
+      usage: usage
+        ? {
+            inputTokens: usage.promptTokens,
+            outputTokens: usage.completionTokens,
+          }
+        : undefined,
     };
   }
 
@@ -367,10 +401,10 @@ async function defaultCancelStream(requestId: string): Promise<void> {
 export class PinnedCloudProvider extends CloudProvider {
   override readonly id: string = `${CLOUD_PROVIDER_ID}:unset`;
 
-  constructor(config: LLMProviderConfig, transport: CloudProviderTransport = {}) {
+  constructor(config: LLMProviderConfig, transport: CloudProviderTransport = {}, pinnedLocalJsonStream = false) {
     // Snapshot the config at construction: later store edits (or mutations of
     // the caller's object) never alter what this instance serves.
-    super(transport, { ...config, modelContextWindows: { ...config.modelContextWindows }, apiKey: config.apiKey });
+    super(transport, { ...config, modelContextWindows: { ...config.modelContextWindows }, apiKey: config.apiKey }, pinnedLocalJsonStream);
     this.id = `${CLOUD_PROVIDER_ID}:${config.id}`;
   }
 }

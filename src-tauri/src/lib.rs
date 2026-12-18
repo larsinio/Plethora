@@ -14,29 +14,37 @@ mod cloud;
 mod cloud_sync;
 mod commands;
 pub mod database;
+pub mod diagnostics;
 mod demo;
 mod entitlements;
 pub mod error;
 mod generator;
 mod rss_preferences;
+pub mod rss_smart_feeds;
 // Linux graphics policy: single owner of the WebKitGTK acceleration env
 // decision (PLETHORA_GPU_MODE), applied from main() before any webview.
 pub mod graphics;
+pub mod health;
 // Linux AppImage parent environment setup must run before WebKit/GStreamer
 // can start helper processes. Other targets use a no-op implementation.
 mod audio_lifecycle;
 mod integrations;
 mod ipc_compat;
 mod kindle_clippings;
+mod laya_runtime;
 mod legacy_data;
 pub mod linux_runtime;
+#[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
 mod mcp;
 mod media_control;
 mod migrations;
 pub mod models;
+#[cfg(plethora_cli)]
 mod notebooklm;
 mod notifications;
 mod ocr;
+pub mod study_mode;
+pub mod study_trail;
 // `pub` (visibility only, no behavior change) so the dev-only diagnostic bin
 // `src/bin/pdf-reflow-diag.rs` can call `pdf::analysis::analyze_page`
 // directly without a Tauri runtime.
@@ -60,6 +68,8 @@ pub mod transcription;
 mod tts;
 mod twitter;
 mod utils;
+pub mod vision;
+pub mod visuals;
 mod youtube;
 // `screenshot` requires the `xcap` crate, which only has a backend on desktop
 // (see the target-specific dependency in Cargo.toml). On android/ios the
@@ -102,7 +112,8 @@ use tokio::sync::Notify;
 use url::Url;
 #[cfg(feature = "startup-bench")]
 mod startup_fixture;
-mod startup_trace;
+#[doc(hidden)]
+pub mod startup_trace;
 
 // Global state for the database
 struct AppState {
@@ -120,26 +131,30 @@ impl AppState {
     }
 }
 
-/// Gates frontend commands until database migrations and managed services are
-/// ready. Native mobile webviews can begin issuing IPC while setup is still in
-/// progress, so repository state must exist early without being queried early.
+/// Gates frontend commands until database migrations and managed services settle.
 #[derive(Default)]
 struct BackendReadyState {
-    ready: AtomicBool,
+    result: std::sync::OnceLock<Result<(), &'static str>>,
     notify: Notify,
+    optional_started: AtomicBool,
 }
 
 impl BackendReadyState {
     fn mark_ready(&self) {
-        self.ready.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        self.finish(Ok(()));
     }
 
-    async fn wait(&self) {
-        while !self.ready.load(Ordering::Acquire) {
+    fn finish(&self, result: Result<(), &'static str>) {
+        if self.result.set(result).is_ok() {
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) -> Result<(), &'static str> {
+        loop {
             let notified = self.notify.notified();
-            if self.ready.load(Ordering::Acquire) {
-                break;
+            if let Some(result) = self.result.get() {
+                return *result;
             }
             notified.await;
         }
@@ -393,8 +408,29 @@ fn greet(name: &str) -> String {
 #[tauri::command]
 async fn wait_for_backend_ready(state: tauri::State<'_, BackendReadyState>) -> Result<(), String> {
     startup_trace::mark("readiness-handler-entry");
-    state.wait().await;
+    let result = state.wait().await.map_err(str::to_owned);
     startup_trace::mark("readiness-handler-complete");
+    result
+}
+
+#[tauri::command]
+async fn start_optional_runtime(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, BackendReadyState>,
+    repository: tauri::State<'_, database::Repository>,
+) -> Result<(), String> {
+    state.wait().await.map_err(str::to_owned)?;
+    if state.optional_started.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    sync::scheduler::init(app.clone());
+    startup_trace::mark("sync-scheduler-initialized");
+    if let Err(error) =
+        browser_sync_server::initialize_if_enabled(Arc::new(repository.inner().clone()), app, None)
+            .await
+    {
+        tracing::warn!("Browser sync server initialization failed: {error}");
+    }
     Ok(())
 }
 
@@ -450,10 +486,23 @@ mod backend_ready_tests {
         tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .expect("backend-ready waiter timed out")
-            .expect("backend-ready waiter panicked");
+            .expect("backend-ready waiter panicked")
+            .expect("backend initialization failed");
+    }
+
+    #[tokio::test]
+    async fn failed_initialization_releases_current_and_future_waiters() {
+        let state = BackendReadyState::default();
+        let (waited, ()) = tokio::join!(state.wait(), async {
+            tokio::task::yield_now().await;
+            state.finish(Err("local-startup-failed"));
+        });
+        assert_eq!(waited, Err("local-startup-failed"));
+        assert_eq!(state.wait().await, waited);
     }
 }
 
+#[cfg(plethora_apk)]
 #[tauri::command]
 async fn download_update_apk(
     app: tauri::AppHandle,
@@ -602,6 +651,7 @@ async fn restore_local_db_backup(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
+        live_db.busy_timeout(std::time::Duration::from_secs(30))?;
         let backup = rusqlite::backup::Backup::new(&backup_db, &mut live_db)?;
         backup.run_to_completion(5, std::time::Duration::from_millis(250), None)?;
         Ok::<(), rusqlite::Error>(())
@@ -725,9 +775,27 @@ fn apply_window_icons(app: &tauri::AppHandle) {
     }
 }
 
+#[tauri::command]
+fn tray_take_pending_action(app: tauri::AppHandle) -> Option<String> {
+    #[cfg(desktop)]
+    {
+        return app
+            .try_state::<crate::tray::PendingTrayAction>()
+            .and_then(|state| state.0.lock().ok().and_then(|mut guard| guard.take()));
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        None
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(not(target_os = "linux"))]
     startup_trace::mark("native-entry");
+    #[cfg(target_os = "linux")]
+    startup_trace::mark("tauri-entry");
     // Install the rustls crypto provider as the very first thing. reqwest's
     // `rustls-tls` feature compiles rustls 0.23 in `*-no-provider` mode, so no
     // provider is auto-registered. On Android the first TLS Client build (which
@@ -786,7 +854,14 @@ pub fn run() {
     // events into that logger, so tracing::warn!/info!/error! reach Logcat on
     // Android and stdout+logfile on desktop.
 
-    const LOCALHOST_PORT: u16 = 9527;
+    // The isolated rehearsal must not load assets from a concurrently running
+    // production app's localhost server. Both origins are in the desktop ACL.
+    #[cfg(all(not(dev), not(any(target_os = "android", target_os = "ios"))))]
+    let (frontend_host, frontend_port) = if utils::keychain::isolated_preview_enabled() {
+        ("127.0.0.1", 15173)
+    } else {
+        ("localhost", 9527)
+    };
 
     // EARLY LOG: Before chrono
     let _ = (|| -> anyhow::Result<()> {
@@ -861,6 +936,25 @@ pub fn run() {
         }));
     }
 
+    #[cfg(target_os = "linux")]
+    if startup_trace::enabled() {
+        builder = builder
+            .plugin(
+                tauri::plugin::Builder::<_, ()>::new("startup-trace")
+                    .js_init_script("window.__PLETHORA_STARTUP_TRACE__ = true;")
+                    .build(),
+            )
+            .on_page_load(|webview, payload| {
+                if webview.label() == "main" {
+                    use tauri::webview::PageLoadEvent;
+                    startup_trace::mark(match payload.event() {
+                        PageLoadEvent::Started => "webview-load-start",
+                        PageLoadEvent::Finished => "webview-load-complete",
+                    });
+                }
+            });
+    }
+
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -914,8 +1008,12 @@ pub fn run() {
                 // extraction failures are error-level and stay visible.
                 .level_for("pdf_extract", log::LevelFilter::Error)
                 .build()
-        })
-        .plugin(tauri_plugin_shell::init())
+        });
+    #[cfg(not(plethora_store))]
+    {
+        builder = builder.plugin(tauri_plugin_shell::init());
+    }
+    builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         // Filesystem access for writeTextFile/readFile from
@@ -961,6 +1059,16 @@ pub fn run() {
         .plugin(plethora_android_vision::init())
         .plugin(plethora_android_nlp::init())
         .plugin(plethora_android_search::init())
+
+        .plugin(plethora_healthconnect::init());
+    #[cfg(target_os = "ios")]
+    { builder = builder.plugin(plethora_backup_exclusion::init()); }
+    #[cfg(target_os = "android")]
+    { builder = builder.plugin(plethora_credential_vault::init()); }
+    #[cfg(feature = "native-healthkit")]
+    { builder = builder.plugin(plethora_healthkit::init()); }
+    #[cfg(not(plethora_store))]
+    { builder = builder
         // StoreKit 2 billing (iOS): native product query, purchase with
         // appAccountToken, verified entitlements, restore, and the
         // Transaction.updates listener. On non-iOS targets every command
@@ -973,6 +1081,7 @@ pub fn run() {
         // platform_unsupported (the crate compiles everywhere so the command
         // surface exists; the Kotlin side loads on Android only).
         .plugin(plethora_playbilling::init());
+    }
 
     // Updater + process (relaunch after install) are desktop-only.
     // The plugin reads its config from the `plugins.updater` block in
@@ -995,7 +1104,7 @@ pub fn run() {
     // tauri:// instead — the mobile WebView can't reach the loopback server.
     #[cfg(all(not(dev), not(any(target_os = "android", target_os = "ios"))))]
     {
-        builder = builder.plugin(tauri_plugin_localhost::Builder::new(LOCALHOST_PORT).build());
+        builder = builder.plugin(tauri_plugin_localhost::Builder::new(frontend_port).host(frontend_host).build());
     }
 
     // Desktop-only: persist the main window's size and maximized state across
@@ -1132,11 +1241,15 @@ pub fn run() {
     }
 
     builder
-        .setup(|app| {
+        .setup(move |app| {
             let app_handle = app.handle().clone();
             install_panic_hook(app_handle.clone());
             log_startup(&app_handle, "startup: begin");
             startup_trace::mark("setup-entry");
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                startup_trace::attach_webview(&window);
+            }
 
             // Dev runs are unbundled binaries; give them the rounded Dock
             // icon that bundled .app builds get from their icns.
@@ -1154,6 +1267,7 @@ pub fn run() {
             // environments without a status-notifier host) — warn and continue.
             #[cfg(desktop)]
             {
+                app.manage(crate::tray::PendingTrayAction::default());
                 if let Err(err) = crate::tray::setup_tray(app) {
                     tracing::warn!("[tray] failed to create tray icon: {err}");
                 }
@@ -1188,25 +1302,88 @@ pub fn run() {
             // Register managed state for one-shot startup notices before any
             // code that might set one (e.g. database recovery) runs.
             startup_notice::register(&app_handle);
+            let diag_dir = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("com.plethora.app"))
+                .join("diagnostics");
+            let cli_args_owned: Vec<String> = std::env::args().collect();
+            let cli_args_refs: Vec<&str> = cli_args_owned.iter().map(|s| s.as_str()).collect();
+            let cli_diag = diagnostics::config::CliDiagnosticsArgs::from_args(cli_args_refs);
+            let export_on_start = cli_diag.export_path.clone();
+            let diag_svc = diagnostics::DiagnosticsService::initialize(
+                diag_dir,
+                cli_diag,
+                tokio::runtime::Handle::try_current().ok(),
+            );
+            if let Some(dest) = export_on_start {
+                let _ = diag_svc.export_bundle(diagnostics::bundle::BundleExportOptions {
+                    destination_path: dest,
+                    excluded_categories: Vec::new(),
+                    max_bytes: None,
+                });
+            }
             app.manage(BackendReadyState::default());
+            app.manage(commands::health::DemoHealthVault::default());
+            app.manage(commands::health_sources::HealthSourceOperations::default());
+            app.manage(health::oauth::HealthOAuthManager::default());
+            app.manage(health::importers::ImportJobManager::default());
+            commands::health_cloud::listen_for_mobile_callback(&app_handle);
             app.manage(external_open::PendingExternalOpens::default());
 
-            let result: anyhow::Result<()> = tauri::async_runtime::block_on(async {
-                // Instantly register critical managed states with lazy/placeholder values.
-                // This happens within the active Tokio runtime context, preventing abort crashes.
-                // It ensures that any early IPC calls from the fast-loading mobile WebView
-                // resolve the State injection successfully rather than throwing "state not managed" errors.
+            // Window APIs stay on the setup thread. Let the WebView paint
+            // while required local initialization proceeds on the runtime.
+            if let Some(window) = app.get_webview_window("main") {
+                // On desktop release builds the frontend is served over
+                // http://localhost via tauri-plugin-localhost, so navigate
+                // the main window there. On android/ios the localhost plugin
+                // is absent and the frontend is served from the bundled
+                // frontendDist via the tauri:// protocol — navigating to
+                // localhost:9527 there leaves the screen blank ("could not
+                // be loaded"), so skip the redirect on mobile.
+                #[cfg(all(
+                    not(dev),
+                    not(any(target_os = "android", target_os = "ios"))
+                ))]
+                if let Ok(url) = Url::parse(&format!("http://{frontend_host}:{frontend_port}/")) {
+                    let _ = window.navigate(url);
+                }
+                #[cfg(all(
+                    feature = "devtools",
+                    not(any(target_os = "ios", target_os = "android"))
+                ))]
+                if crate::utils::keychain::env_or_legacy("PLETHORA_OPEN_DEVTOOLS").is_some() {
+                    window.open_devtools();
+                }
+                startup_trace::mark("webview-setup-complete");
+
+                // Hide the Linux menu bar where it would otherwise clutter the UI.
+                // Windows WebView2 needs the native menu visible for accelerators.
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = window.hide_menu();
+                }
+
+                #[cfg(desktop)]
+                external_open::queue_startup_args(&app_handle);
+            }
+
+            let app = app_handle.clone();
+            let initialize = async move {
+                let app_handle = app.clone();
+                // These services are constructed in the Tokio runtime.
                 app.manage(AppState::new());
                 let saved_ai_config =
-                    commands::ai::load_ai_config_preferences(&app.handle().clone());
+                    commands::ai::load_ai_config_preferences(&app);
                 app.manage(AIState {
                     config: Arc::new(std::sync::Mutex::new(saved_ai_config)),
                 });
+                app.manage(rss_smart_feeds::worker::SmartFeedWorkerState::new());
                 app.manage(FocusTimer::new());
-            app.manage(media_control::MediaControlBridge::default());
-            app.manage(media_compat::jobs::MediaCompatState::new());
-            app.manage(audio_lifecycle::AudioLifecycleState::default());
-            audio_lifecycle::start(app.handle());
+                app.manage(media_control::MediaControlBridge::default());
+                app.manage(media_compat::jobs::MediaCompatState::new());
+                app.manage(audio_lifecycle::AudioLifecycleState::default());
+                audio_lifecycle::start(&app);
                 app.manage(commands::podcast::PodcastTranscriptionTokens::default());
                 // document_id -> plugin job id for running on-device STT jobs
                 // (cancel support for transcribe_audio_file_on_device).
@@ -1214,12 +1391,10 @@ pub fn run() {
                 app.manage(Arc::new(entitlements::EntitlementCache::new()));
                 app.manage(Arc::new(plethora_auth::AuthManager::new()));
                 startup_trace::mark("auth-init-start");
-                plethora_auth::init(app.handle().clone());
+                plethora_auth::init(app.clone());
                 startup_trace::mark("auth-init-complete");
                 app.manage(Arc::new(plethora_cloud::CloudJobService::new()));
                 app.manage(Arc::new(sync::SyncEngine::new()));
-                sync::scheduler::init(app.handle().clone());
-                startup_trace::mark("sync-scheduler-initialized");
 
                 // Initialize the OCR processor with defaults before any IPC
                 // can arrive: cold-start OCR commands used to fail with
@@ -1230,10 +1405,22 @@ pub fn run() {
                 commands::ocr::ensure_processor_initialized().await;
                 startup_trace::mark("ocr-init-complete");
 
-                let app_dir = app
-                    .path()
-                    .app_data_dir()
-                    .context("Failed to get app data dir")?;
+                let isolated_preview = utils::keychain::isolated_preview_enabled();
+                let app_dir = if let Some(custom_dir) = std::env::var_os("PLETHORA_DATA_DIR")
+                    .filter(|v| !v.is_empty())
+                {
+                    std::path::PathBuf::from(custom_dir)
+                } else {
+                    let base = app
+                        .path()
+                        .app_data_dir()
+                        .context("Failed to get app data dir")?;
+                    if isolated_preview {
+                        base.join("reading-preview-sandbox")
+                    } else {
+                        base
+                    }
+                };
 
                 #[cfg(feature = "startup-bench")]
                 startup_fixture::validate_dir(&app_dir)?;
@@ -1257,7 +1444,7 @@ pub fn run() {
                 // the consent dialog itself lives in the frontend so it can
                 // be localized (see MainLayout).
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                {
+                if !isolated_preview {
                     if let Some(legacy_dir) = legacy_data::detect_pending_migration(&app_dir) {
                         log_startup(
                             &app_handle,
@@ -1347,21 +1534,17 @@ pub fn run() {
                     }
                 }
 
-                // Retrieve the AppState managed early on the builder and store the database in it
-                let app_state = app.state::<AppState>();
                 let pool = db.pool().clone();
-                *app_state.db.lock().expect("app state mutex poisoned") = Some(db);
-
                 log_startup(&app_handle, "startup: database initialized");
                 startup_trace::mark("database-open-complete");
 
-                // Register the real repository immediately so early mobile IPC
-                // can resolve State<Repository>. invokeCommand waits on
-                // BackendReadyState, so normal commands cannot query it before
-                // migrations complete.
-                let repo = database::Repository::new(pool.clone());
-                if !app.manage(repo.clone()) {
-                    anyhow::bail!("Repository state was already managed before database setup");
+                #[cfg(target_os = "linux")]
+                if startup_trace::enabled() {
+                    let delay = std::env::var("PLETHORA_STARTUP_MIGRATION_DELAY_MS")
+                        .ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0).min(30_000);
+                    if delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
                 }
 
                 startup_trace::mark("migrations-start");
@@ -1374,6 +1557,22 @@ pub fn run() {
 
                 #[cfg(feature = "startup-bench")]
                 startup_fixture::prepare(&app_dir, &pool).await?;
+
+                // Publish database handles only once required migrations and
+                // recovery are complete. Commands using the shared readiness
+                // gate wait for the rest of managed state as well.
+                let repo = database::Repository::new(pool.clone());
+                if !app.manage(repo.clone()) {
+                    anyhow::bail!("Repository state was already managed before database setup");
+                }
+                *app.state::<AppState>().db.lock().expect("app state mutex poisoned") = Some(db);
+
+                match commands::health::open_vault(&app, &app_dir).await {
+                    Ok(vault) => {
+                        app.manage(vault);
+                    }
+                    Err(error) => tracing::warn!(%error, "Health vault unavailable"),
+                }
 
                 migrations::fsrs7_migration::spawn_fsrs7_migration(pool.clone());
 
@@ -1396,7 +1595,9 @@ pub fn run() {
                 }
 
                 // Initialize cloud auth provider and AI key store (managed immediately so commands can access them)
-                let legacy_store_dir = {
+                let legacy_store_dir = if isolated_preview {
+                    None
+                } else {
                     let legacy = legacy_data::legacy_app_data_dir(&app_dir);
                     if legacy.is_dir() {
                         Some(legacy)
@@ -1420,11 +1621,11 @@ pub fn run() {
                 app.manage(models::hf::commands::ActiveHfDownloads::default());
                 app.manage(transcription::TranscriptionState {
                     job_queue: transcription::job_queue::JobQueue::new(
-                        app.handle().clone(),
+                        app.clone(),
                         repo.clone(),
                     ),
                     auto_queue: transcription::auto_queue::AutoTranscriptionQueue::new(
-                        app.handle().clone(),
+                        app.clone(),
                         repo.clone(),
                     ),
                 });
@@ -1434,13 +1635,21 @@ pub fn run() {
                 app.manage(commands::ai_learning::AiLearningState::new(
                     repo.clone(),
                 ));
+                let mirage_engine =
+                    vision::MirageEngine::with_models_dir(app_dir.join("models"));
+                app.manage(mirage_engine.clone());
+                vision::search_worker::spawn_background_visual_indexer(
+                    repo.clone(),
+                    mirage_engine,
+                    16,
+                );
                 // On-device embedding bridge (task 4.5, design D10): hand the
                 // indexer a direct Rust→Kotlin path into the android-genai
                 // plugin's EmbeddingGemma command. Android only; everywhere
                 // else the OnDevice backend stays the lexical-only stub.
                 #[cfg(target_os = "android")]
                 {
-                    let bridge_app = app.handle().clone();
+                    let bridge_app = app.clone();
                     ai_learning::embeddings_backend::install_on_device_embedder(std::sync::Arc::new(
                         move |texts: &[String], normalize: bool, kind: &str| {
                             let plugin_kind = match kind {
@@ -1470,7 +1679,7 @@ pub fn run() {
 
                 #[cfg(target_os = "ios")]
                 {
-                    let bridge_app = app.handle().clone();
+                    let bridge_app = app.clone();
                     ai_learning::embeddings_backend::install_on_device_embedder(std::sync::Arc::new(
                         move |texts: &[String], _normalize: bool, _kind: &str| {
                             plethora_apple_intelligence::embed_texts_via_app(
@@ -1495,8 +1704,8 @@ pub fn run() {
                             })
                         },
                     ));
-                    let spotlight_app = app.handle().clone();
-                    let spotlight_app_delete = app.handle().clone();
+                    let spotlight_app = app.clone();
+                    let spotlight_app_delete = app.clone();
                     ai_learning::spotlight::install_spotlight_projector(
                         std::sync::Arc::new(move |items: &[ai_learning::spotlight::SpotlightItem]| {
                             let payload: Vec<serde_json::Value> = items
@@ -1611,79 +1820,83 @@ pub fn run() {
                     }
                 });
 
-                // Sweep any stale staging import files older than 24h
-                commands::document::sweep_stale_staging_files(&app_handle);
+                // Sweep any stale unreferenced staging import files older than 24h
+                commands::document::sweep_stale_staging_files(&app_handle, &repo).await;
 
                 // Repository state was managed earlier in setup (right after it
                 // was created), so there is nothing to manage here.
 
-                // Initialize browser sync server in the background if auto-start is enabled.
-                let bg_app_handle = app_handle.clone();
-                let repo_arc = std::sync::Arc::new(database::Repository::new(pool));
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) =
-                        browser_sync_server::initialize_if_enabled(repo_arc, bg_app_handle, None)
-                            .await
-                    {
-                        tracing::warn!("Browser sync server initialization failed: {}", e);
+                Ok::<(), anyhow::Error>(())
+            };
+            tauri::async_runtime::spawn(async move {
+                let result = initialize.await;
+                let readiness = app_handle.state::<BackendReadyState>();
+                match result {
+                    Ok(()) => {
+                        readiness.mark_ready();
+                        startup_trace::mark("native-ready");
+                        log_startup(&app_handle, "startup: backend ready");
+                        log_startup(&app_handle, "startup: complete");
                     }
-                });
-
-                if let Some(window) = app.get_webview_window("main") {
-                    // On desktop release builds the frontend is served over
-                    // http://localhost via tauri-plugin-localhost, so navigate
-                    // the main window there. On android/ios the localhost plugin
-                    // is absent and the frontend is served from the bundled
-                    // frontendDist via the tauri:// protocol — navigating to
-                    // localhost:9527 there leaves the screen blank ("could not
-                    // be loaded"), so skip the redirect on mobile.
-                    #[cfg(all(
-                        not(dev),
-                        not(any(target_os = "android", target_os = "ios"))
-                    ))]
-                    if let Ok(url) = Url::parse(&format!("http://localhost:{LOCALHOST_PORT}/")) {
-                        let _ = window.navigate(url);
+                    Err(err) => {
+                        readiness.finish(Err("local-startup-failed"));
+                        startup_trace::mark("native-failed");
+                        log_startup(&app_handle, &format!("startup: error: {err:#}"));
                     }
-                    #[cfg(all(
-                        feature = "devtools",
-                        not(any(target_os = "ios", target_os = "android"))
-                    ))]
-                    if crate::utils::keychain::env_or_legacy("PLETHORA_OPEN_DEVTOOLS").is_some() {
-                        window.open_devtools();
-                    }
-                    tracing::info!("Webview ready at {:?}", window.url());
-
-                    // Hide the Linux menu bar where it would otherwise clutter the UI.
-                    // Windows WebView2 needs the native menu visible for accelerators.
-                    #[cfg(target_os = "linux")]
-                    {
-                        let _ = window.hide_menu();
-                    }
-
-                    #[cfg(desktop)]
-                    external_open::queue_startup_args(&app_handle);
                 }
-
-                app.state::<BackendReadyState>().mark_ready();
-                startup_trace::mark("native-ready");
-                log_startup(&app_handle, "startup: backend ready");
-
-                Ok(())
             });
-
-            if let Err(err) = result {
-                log_startup(&app_handle, &format!("startup: error: {err:#}"));
-                return Err(err.into());
-            }
-
-            log_startup(&app_handle, "startup: complete");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             greet,
             wait_for_backend_ready,
+            start_optional_runtime,
             ping_health,
+            commands::health::health_list_providers,
+            commands::health_cloud::health_connect_cloud,
+            commands::health_cloud::health_sync_cloud,
+            commands::health_sources::health_connect_native,
+            commands::health_sources::health_sync_native,
+            commands::health_sources::health_disconnect_provider,
+            commands::health::health_get_connections,
+            commands::health::health_get_source_preferences,
+            commands::health::health_set_source_preferences,
+            commands::health::health_get_privacy_settings,
+            commands::health::health_update_privacy_settings,
+            commands::health::health_get_consent_log,
+            commands::health::health_upsert_manual_sleep,
+            commands::health::health_get_manual_sleep,
+            commands::health::health_delete_manual_sleep,
+            commands::health::health_override_sleep_kind,
+            commands::health::health_import_file,
+            commands::health::health_export_json,
+            commands::health::health_import_encrypted_bundle,
+            commands::health::health_export_encrypted_bundle,
+            commands::health::health_load_demo_dataset,
+            commands::health::health_clear_demo_dataset,
+            commands::health::health_delete_provider_data,
+            commands::health::health_wipe_all_data,
+            commands::health::health_get_sleep_chart_data,
+            commands::health::health_get_learning_insights,
+            commands::health::health_get_study_plan_insights,
+            commands::health::health_list_import_adapters,
+            commands::health::health_get_provider_export_guides,
+            commands::health::health_pick_wearable_import_files,
+            commands::health::health_preview_wearable_import,
+            commands::health::health_commit_wearable_import,
+            commands::health::health_cancel_wearable_import,
+            commands::health::health_list_import_batches,
+            commands::health::health_delete_import_batch,
+            commands::health::health_save_csv_mapping_profile,
+            commands::health::health_list_csv_mapping_profiles,
+            commands::health::health_delete_csv_mapping_profile,
+            commands::health::health_pick_watched_folder,
+            commands::health::health_add_watched_folder,
+            commands::health::health_list_watched_folders,
+            commands::health::health_remove_watched_folder,
+            commands::health::health_scan_watched_folders,
             commands::memory_scenario::get_memory_scenario_config,
+            #[cfg(plethora_apk)]
             download_update_apk,
             updater_bundle_type,
             consume_startup_notice,
@@ -1695,11 +1908,21 @@ pub fn run() {
             commands::get_bundled_help_index,
             commands::search_help_docs_native,
             commands::get_documents,
+            commands::mirage_status,
+            commands::mirage_ensure_model,
+            commands::mirage_analyze_image,
+            commands::mirage_snap_to_extract,
+            commands::mirage_generate_occlusion_cards,
+            commands::mirage_create_region_occlusion_card,
+            commands::mirage_search_visual,
+            commands::mirage_index_asset,
             commands::create_language_profile,
             commands::get_language_profiles,
             commands::get_language_profile,
             commands::update_language_profile,
             commands::archive_language_profile,
+            commands::unarchive_language_profile,
+            commands::delete_language_profile_association,
             commands::delete_language_profile,
             commands::get_active_language_profile,
             commands::set_active_language_profile,
@@ -1716,6 +1939,13 @@ pub fn run() {
             commands::upsert_language_lexical_entry,
             commands::get_language_lexical_entry,
             commands::list_language_lexical_entries,
+            commands::search_language_lexical_entries,
+            commands::delete_language_lexical_entry,
+            commands::delete_language_occurrence,
+            commands::purge_expired_language_occurrences,
+            commands::list_language_surface_forms,
+            commands::list_language_lookup_events,
+            commands::import_language_lexicon,
             commands::record_language_encounter,
             commands::record_language_encounter_batch,
             commands::list_language_occurrences,
@@ -1724,6 +1954,7 @@ pub fn run() {
             commands::apply_language_lexical_override,
             commands::export_language_lexicon,
             commands::serialize_language_lexicon_for_sync,
+            commands::apply_language_lexicon_sync,
             commands::get_language_knowledge_state,
             commands::resolve_language_knowledge_state,
             commands::set_language_knowledge_state,
@@ -1732,15 +1963,51 @@ pub fn run() {
             commands::list_language_knowledge_history,
             commands::undo_language_knowledge_change,
             commands::create_language_memorization_link,
+            commands::list_language_knowledge_states,
+            commands::list_language_memorization_links,
+            commands::delete_language_memorization_link,
+            commands::list_language_knowledge_evidence,
             commands::preview_language_known_word_import,
             commands::import_language_known_words,
             commands::export_language_knowledge,
+            commands::serialize_language_knowledge_for_sync,
+            commands::apply_language_knowledge_sync,
             commands::upsert_language_practice_attempt,
             commands::get_language_practice_attempt,
             commands::list_language_practice_attempts,
+            commands::import_language_practice_attempts,
             commands::delete_language_practice_attempt,
             commands::purge_expired_language_practice_attempts,
             commands::export_language_practice_attempts,
+            commands::upsert_language_phrase,
+            commands::list_language_phrases,
+            commands::delete_language_phrase,
+            commands::upsert_language_srs_draft,
+            commands::find_language_srs_draft_by_key,
+            commands::upsert_language_audio_alignment,
+            commands::list_language_audio_alignments,
+            commands::upsert_language_coverage_result,
+            commands::get_language_coverage_results,
+            commands::invalidate_language_coverage_for_entry,
+            commands::upsert_language_recommendation_candidate,
+            commands::list_language_recommendation_candidates,
+            commands::record_language_analytics_event,
+            commands::list_language_analytics_daily,
+            commands::record_language_generated_document,
+            commands::list_language_generated_documents,
+            commands::put_language_translation_cache,
+            commands::get_language_translation_cache,
+            commands::put_language_processing_job,
+            commands::get_language_processing_job,
+            commands::put_language_processing_chunk,
+            commands::get_language_processing_chunks,
+            commands::put_language_processing_result,
+            commands::get_language_processing_result,
+            commands::list_language_packs,
+            commands::install_language_pack_with_entries,
+            commands::lookup_language_pack_dictionary,
+            commands::verify_language_pack,
+            commands::remove_language_pack,
             commands::get_document,
             commands::resolve_document_cover,
             commands::set_document_cover,
@@ -1776,6 +2043,15 @@ pub fn run() {
             commands::saved_queues::get_active_saved_queue_id,
             commands::saved_queues::set_active_saved_queue_id,
             commands::get_document_position,
+            commands::reading_continuation::get_reading_stop_context,
+            commands::reading_continuation::submit_reading_stop,
+            commands::reading_continuation::preview_reading_migration,
+            commands::reading_continuation::upgrade_reading_library_on_device,
+            commands::reading_continuation::reading_library_upgrade_available,
+            commands::reading_continuation::preview_reading_offers,
+            commands::reading_continuation::commit_reading_foreground_activation,
+            commands::reading_continuation::list_recent_reading_receipts,
+            commands::reading_continuation::clear_reading_run,
             commands::audio_playback::claim_audio_owner,
             commands::audio_playback::commit_audio_checkpoint,
             commands::audio_playback::get_audio_checkpoint,
@@ -1808,6 +2084,9 @@ pub fn run() {
             commands::hash_document_file,
             commands::get_pdf_document_source_info,
             commands::read_pdf_document_range,
+            commands::save_rotated_pdf_copy,
+            commands::save_pdf_page_copy,
+            commands::save_pdf_viewer_artifact,
             commands::get_pdf_reflow_cache_page,
             commands::put_pdf_reflow_cache_page,
             commands::delete_pdf_reflow_cache,
@@ -1833,6 +2112,8 @@ pub fn run() {
             media_compat::commands::get_media_compatibility_cache_usage,
             media_compat::commands::clear_media_compatibility_cache,
             media_compat::commands::prune_media_compatibility_cache,
+            media_compat::commands::start_media_stream_session,
+            media_compat::commands::stop_media_stream_session,
             epub_server::get_epub_stream_url,
             web_proxy::get_web_proxy_url,
             web_proxy::set_web_bridge_script,
@@ -1851,6 +2132,7 @@ pub fn run() {
             commands::get_extract,
             commands::create_extract,
             commands::update_extract,
+            commands::update_pdf_annotation,
             commands::delete_extract,
             commands::set_extract_priority,
             commands::get_learning_object_sources,
@@ -1880,6 +2162,8 @@ pub fn run() {
             commands::ai_conversation_replace_sources,
             commands::ai_conversation_journal_import,
             commands::ai_conversation_list_import_journal,
+            commands::assistant_panel_conversations_get,
+            commands::assistant_panel_conversations_set,
             commands::update_learning_item_content_with_version,
             commands::update_learning_item_tags,
             commands::update_learning_item_priority,
@@ -1959,6 +2243,7 @@ pub fn run() {
             commands::get_queue_with_playlist_intersperse,
             commands::get_queue_stats,
             commands::postpone_item,
+            commands::reschedule_document,
             commands::bulk_suspend_items,
             commands::bulk_unsuspend_items,
             commands::bulk_delete_items,
@@ -1972,6 +2257,7 @@ pub fn run() {
             commands::export_queue,
             commands::advance_item,
             commands::advance_due_queue,
+            tray_take_pending_action,
             commands::load_balance_queue,
             commands::apply_easy_days,
             commands::simulate_review_forecast,
@@ -2052,28 +2338,18 @@ pub fn run() {
             commands::get_leech_dashboard,
             commands::get_workload_data,
             commands::get_workload_day_details,
-            youtube::check_ytdlp,
-            youtube::setup_ytdlp_auto,
-            youtube::get_ytdlp_path,
             youtube::get_youtube_video_info,
-            youtube::get_youtube_formats,
-            youtube::download_youtube_video,
             youtube::get_youtube_transcript,
             youtube::get_youtube_transcript_by_id,
             youtube::save_youtube_transcript_segments,
-            youtube::fetch_youtube_transcript_on_device,
-            youtube::on_device_transcript_available,
-            youtube::search_youtube_videos,
-            youtube::get_youtube_playlist_info,
             youtube::extract_youtube_video_id,
             youtube::import_youtube_video,
-            youtube::set_youtube_cookies_path,
-            youtube::get_youtube_cookies_path,
             twitter::import_twitter_video,
             twitter::get_twitter_video_info,
             twitter::get_twitter_thread,
             twitter::import_twitter_thread,
             twitter::enrich_twitter_thread,
+            twitter::cache_twitter_video,
             youtube::get_youtube_chapters,
             commands::import_video_file,
             commands::get_video_storage_path,
@@ -2100,7 +2376,6 @@ pub fn run() {
             commands::rate_video_extract,
             commands::mark_video_extract_seen,
             commands::get_video_extract_lifecycle,
-            commands::check_youtube_runtime_health,
             commands::parse_audiobook_metadata,
             commands::import_podcast_audio_file,
             commands::scan_directory_for_audiobooks,
@@ -2115,6 +2390,9 @@ pub fn run() {
             // Audio Editions and Listening Sessions commands
             commands::create_audio_edition,
             commands::get_audio_edition,
+            commands::get_pocket_audio_edition_source,
+            commands::publish_pocket_audio_edition_section,
+            commands::export_pocket_audio_edition,
             commands::get_audio_edition_by_document,
             commands::list_audio_editions,
             commands::update_audio_edition_status,
@@ -2169,43 +2447,86 @@ pub fn run() {
             integrations::delete_from_obsidian,
             integrations::sync_flashcard_to_anki,
             integrations::sync_flashcards_to_anki,
+            #[cfg(plethora_cli)]
             integrations::start_extension_server,
+            #[cfg(plethora_cli)]
             integrations::stop_extension_server,
+            #[cfg(plethora_cli)]
             integrations::get_extension_server_status,
             integrations::send_to_extension,
             integrations::process_extension_page,
             // NotebookLM integration commands
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_get_settings,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_set_settings,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_connect,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_disconnect,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_health,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_list_notebooks,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_create_notebook,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_select_notebook,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_list_sources,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_add_source,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_refresh_source,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_ask,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_research,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_generate_artifact,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_get_jobs,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_get_job,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_set_artifact_position,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_preview_flashcards,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_preview_quiz_import,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_sync_flashcards,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_sync_quiz,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_sync_preview_items,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_export_job_artifact,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_import_job_artifact,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_check_cli,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_cli_login,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_cli_logout,
+            #[cfg(plethora_cli)]
             notebooklm::notebooklm_cli_status,
             pocket_tts::pocket_tts_status,
             pocket_tts::pocket_tts_generate,
             pocket_tts::pocket_tts_install,
+            pocket_tts::pocket_tts_cancel_generation,
+            pocket_tts::pocket_tts_model_status,
+            pocket_tts::pocket_tts_model_download,
+            pocket_tts::pocket_tts_model_remove,
+            pocket_tts::pocket_tts_cleanup_legacy,
+            pocket_tts::voices::pocket_tts_preview_voice,
+            pocket_tts::voices::pocket_tts_import_voice,
+            pocket_tts::voices::pocket_tts_list_voices,
+            pocket_tts::voices::pocket_tts_rename_voice,
+            pocket_tts::voices::pocket_tts_delete_voice,
+            pocket_tts::voices::pocket_tts_export_embedding,
+            pocket_tts::voices::pocket_tts_import_embedding,
             pocket_tts::pocket_tts_cancel_install,
             pocket_tts::pocket_tts_uninstall,
             pocket_tts::pocket_tts_stop,
@@ -2254,6 +2575,20 @@ pub fn run() {
             commands::score_rss_items_semantic,
             commands::rebuild_rss_preference_profile,
             commands::get_rss_articles_with_intelligence,
+            commands::create_rss_smart_feed,
+            commands::get_rss_smart_feeds,
+            commands::get_rss_smart_feed,
+            commands::update_rss_smart_feed,
+            commands::delete_rss_smart_feed,
+            commands::get_rss_smart_feed_articles,
+            commands::evaluate_rss_smart_feed,
+            commands::cancel_rss_smart_feed_evaluation,
+            commands::get_rss_smart_feed_progress,
+            commands::submit_rss_smart_feed_feedback,
+            commands::get_rss_smart_feed_capabilities,
+            commands::get_article_smart_feed_memberships,
+            commands::export_rss_smart_feeds,
+            commands::import_rss_smart_feeds,
             commands::mark_rss_article_unread,
             commands::mark_rss_articles_before_date_read,
             commands::mark_rss_articles_after_date_read,
@@ -2317,30 +2652,41 @@ pub fn run() {
             commands::send_cards_due_notification,
             commands::send_review_completed_notification,
             commands::send_document_imported_notification,
-            // Anna's Archive commands
-            commands::search_books,
-            commands::download_book,
-            commands::get_available_mirrors,
             commands::schedule_study_reminders,
             commands::get_notification_settings,
             commands::update_notification_settings,
             commands::create_custom_notification,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_list_servers,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_add_server,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_remove_server,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_update_server,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_list_tools,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_call_tool,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_get_app_tools,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_call_app_tool,
             // Deprecated pre-rebrand aliases — removed after one release.
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_get_incrementum_tools,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_call_incrementum_tool,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_get_server_tools,
+            #[cfg(any(plethora_local_mcp, plethora_remote_mcp))]
             commands::mcp::mcp_get_server_info,
+            commands::llm::llm_authorize_dispatch,
+            commands::llm::llm_revoke_dispatches,
             commands::llm::llm_chat,
             commands::llm::llm_chat_with_context,
             commands::llm::llm_stream_chat,
+            commands::llm::llm_stream_chat_with_context,
             commands::llm::llm_cancel_stream,
             commands::llm::llm_get_models,
             commands::llm::llm_test_connection,
@@ -2396,13 +2742,27 @@ pub fn run() {
             commands::is_provider_available,
             commands::get_ocr_config,
             commands::update_ocr_config,
+            #[cfg(plethora_cli)]
             commands::nougat_runtime_status,
+            #[cfg(plethora_cli)]
             commands::nougat_install_managed_runtime,
+            #[cfg(plethora_cli)]
+            laya_runtime::laya_server_status,
+            #[cfg(plethora_cli)]
+            laya_runtime::laya_server_start,
+            #[cfg(plethora_cli)]
+            laya_runtime::laya_server_stop,
+            #[cfg(plethora_cli)]
             commands::glm_runtime_status,
+            #[cfg(plethora_cli)]
             commands::glm_download_ollama_installer,
+            #[cfg(plethora_cli)]
             commands::glm_open_installer,
+            #[cfg(plethora_cli)]
             commands::glm_start_ollama_runtime,
+            #[cfg(plethora_cli)]
             commands::glm_stop_ollama_runtime,
+            #[cfg(plethora_cli)]
             commands::glm_pull_ollama_model,
             #[cfg(all(
                 feature = "screenshot",
@@ -2434,9 +2794,13 @@ pub fn run() {
             transcription::delete_transcription_model,
             transcription::start_transcription,
             transcription::transcription_compute_diagnostics,
+            #[cfg(plethora_cli)]
             transcription::gpu_runtime_status,
+            #[cfg(plethora_cli)]
             transcription::gpu_runtime_install,
+            #[cfg(plethora_cli)]
             transcription::gpu_runtime_install_cancel,
+            #[cfg(plethora_cli)]
             transcription::gpu_runtime_uninstall,
             models::hf::commands::hf_inspect_model,
             models::hf::commands::hf_install_model,
@@ -2527,6 +2891,14 @@ pub fn run() {
             commands::podcast::split_audio_for_groq_mobile,
             commands::podcast::cleanup_mobile_audio_chunks,
             commands::podcast::transcribe_podcast_groq_chunks,
+            #[cfg(target_os = "linux")]
+            commands::linux_dictation::linux_dictation_status,
+            #[cfg(target_os = "linux")]
+            commands::linux_dictation::linux_dictation_start,
+            #[cfg(target_os = "linux")]
+            commands::linux_dictation::linux_dictation_stop,
+            #[cfg(target_os = "linux")]
+            commands::linux_dictation::linux_dictation_cancel,
             commands::podcast::transcribe_audio_file_groq,
             commands::podcast::transcribe_audio_file_on_device,
             commands::podcast::cancel_on_device_transcription,
@@ -2644,10 +3016,41 @@ pub fn run() {
             commands::create_study_plan,
             commands::list_study_plans,
             commands::get_study_plan,
+            commands::get_study_reading_trail,
+            commands::save_study_reading_manifest,
+            commands::save_study_trail_session,
+            commands::get_study_attempt_sources,
+            commands::get_study_reading_chunks,
+            commands::generate_study_trail_segments,
+            commands::get_study_trail_overview,
+            commands::upsert_study_mode_session,
+            commands::get_study_mode_session,
+            commands::find_study_mode_session_by_scope,
+            commands::save_study_mode_artifact,
+            commands::list_study_mode_artifacts,
+            commands::mark_study_mode_artifacts_stale,
+            commands::dismiss_study_mode_artifact,
+            commands::restore_study_mode_artifact,
+            commands::delete_study_mode_artifact,
+            commands::delete_study_mode_artifacts_for_scope,
+            commands::upsert_study_learner_preference,
+            commands::list_study_learner_preferences,
+            commands::delete_study_learner_preference,
+            commands::create_study_formative_question,
+            commands::submit_study_formative_answer,
+            commands::verify_study_mode_artifact,
+            commands::record_study_efficacy_event,
+            commands::update_study_trail_item_progress,
+            commands::submit_formative_check,
+            commands::generate_formative_multiple_choice,
+            commands::override_study_trail_assignment,
+            commands::check_assessment_eligibility,
+            commands::get_remediation_trail_items,
             commands::save_study_plan_draft,
             commands::rename_study_plan,
             commands::get_study_plan_preferences,
             commands::update_study_plan_preferences,
+            commands::update_study_plan_language_linkage,
             commands::publish_study_plan_version,
             commands::discard_study_plan_draft,
             commands::set_study_plan_node_activity,
@@ -2703,7 +3106,131 @@ pub fn run() {
             commands::refresh_local_learning_gaps,
             commands::reconcile_learning_evidence,
             commands::record_remediation_disposition,
+            // Unified Learning Events (Phase 1A)
+            commands::append_learning_event,
+            commands::append_learning_events_batch,
+            commands::retract_learning_event,
+            commands::list_learning_events,
+            commands::get_learning_event_checkpoint,
+            commands::advance_learning_event_checkpoint,
+            // Persistent Guided Learning Sessions, Time Accounting & Analytics
+            commands::learning_sessions::upsert_learning_session,
+            commands::learning_sessions::list_learning_sessions,
+            commands::learning_sessions::get_learning_session_detail,
+            commands::learning_sessions::delete_learning_session,
+            commands::learning_sessions::recover_interrupted_learning_sessions,
+            commands::learning_sessions::record_activity_interval,
+            commands::learning_sessions::get_time_accounting_summary,
+            commands::get_comprehensive_analytics,
+            commands::set_learning_goal_target,
+            commands::get_goal_attainment_history,
+            commands::dismiss_learning_insight,
+            commands::list_dismissed_learning_insights,
+            commands::get_learning_insight_preferences,
+            commands::update_learning_insight_preferences,
+            commands::rebuild_analytics_aggregates,
+            commands::delete_learning_analytics_history,
+            commands::export_learning_analytics,
+            // Persistent 5D Learner Model (Phase 1B)
+            commands::record_competency_evidence,
+            commands::invalidate_competency_evidence,
+            commands::recompute_concept_competency,
+            commands::get_concept_competency_profile,
+            commands::list_concept_competency_profiles,
+            commands::set_learner_competency_declaration,
+            commands::get_concept_evidence_history,
+            // Unified Learning Goals (Phase 1C)
+            commands::create_learning_goal,
+            commands::list_learning_goals,
+            commands::get_learning_goal_detail,
+            commands::update_learning_goal,
+            commands::evolve_learning_goal,
+            commands::delete_learning_goal,
+            commands::link_learning_goal_source,
+            commands::unlink_learning_goal_source,
+            commands::upsert_learning_goal_milestone,
+            commands::get_learning_goal_feasibility,
+            commands::list_goals_for_source,
+            // Reading Goals & Motivation
+            commands::create_reading_goal,
+            commands::get_active_reading_goal,
+            commands::update_reading_goal,
+            commands::get_goal_progress,
+            commands::update_goal_progress,
+            commands::get_reading_streak,
+            commands::get_achievements,
+            commands::check_and_unlock_achievements,
             audio_lifecycle::get_audio_lifecycle_capabilities,
+            diagnostics::diagnostics_get_overview,
+            diagnostics::diagnostics_set_preferences,
+            diagnostics::diagnostics_start_investigation,
+            diagnostics::diagnostics_stop_investigation,
+            diagnostics::diagnostics_emit_events,
+            diagnostics::diagnostics_query_events,
+            diagnostics::diagnostics_frontend_heartbeat,
+            diagnostics::diagnostics_report_lifecycle,
+            diagnostics::diagnostics_record_ipc_metric,
+            diagnostics::diagnostics_get_metrics,
+            diagnostics::diagnostics_get_incidents,
+            diagnostics::diagnostics_get_previous_session,
+            diagnostics::diagnostics_acknowledge_previous_session,
+            diagnostics::diagnostics_clear_storage,
+            diagnostics::diagnostics_get_dir,
+            diagnostics::diagnostics_preview_bundle,
+            diagnostics::diagnostics_export_bundle,
+            diagnostics::diagnostics_cancel_export,
+            diagnostics::diagnostics_trigger_fault,
+            #[cfg(plethora_cli)]
+            commands::antigravity::antigravity_plan_status,
+            #[cfg(plethora_cli)]
+            commands::antigravity::antigravity_diagram_models,
+            #[cfg(plethora_cli)]
+            commands::antigravity::antigravity_draw,
+            #[cfg(plethora_cli)]
+            commands::antigravity::antigravity_cancel,
+            #[cfg(plethora_cli)]
+            commands::antigravity::chat::antigravity_chat_start,
+            #[cfg(plethora_cli)]
+            commands::antigravity::chat::antigravity_chat_configure,
+            #[cfg(plethora_cli)]
+            commands::antigravity::chat::antigravity_chat_send,
+            #[cfg(plethora_cli)]
+            commands::antigravity::chat::antigravity_chat_stop,
+            #[cfg(plethora_cli)]
+            commands::chatgpt_plan::chatgpt_plan_status,
+            #[cfg(plethora_cli)]
+            commands::chatgpt_plan::chatgpt_plan_sign_in,
+            #[cfg(plethora_cli)]
+            commands::chatgpt_plan::chatgpt_plan_disconnect,
+            #[cfg(plethora_cli)]
+            commands::chatgpt_plan::chatgpt_plan_models,
+            #[cfg(plethora_cli)]
+            commands::chatgpt_plan::chatgpt_plan_complete,
+            #[cfg(plethora_cli)]
+            commands::chatgpt_plan::chatgpt_plan_cancel,
+            #[cfg(plethora_cli)]
+            commands::copilot_plan::copilot_plan_status,
+            #[cfg(plethora_cli)]
+            commands::copilot_plan::copilot_plan_sign_in,
+            #[cfg(plethora_cli)]
+            commands::copilot_plan::copilot_plan_disconnect,
+            #[cfg(plethora_cli)]
+            commands::copilot_plan::copilot_plan_models,
+            #[cfg(plethora_cli)]
+            commands::copilot_plan::copilot_plan_complete,
+            #[cfg(plethora_cli)]
+            commands::copilot_plan::copilot_plan_cancel,
+            commands::minimax_plan::minimax_plan_status,
+            commands::minimax_plan::minimax_plan_connect,
+            commands::minimax_plan::minimax_plan_disconnect,
+            commands::minimax_plan::minimax_plan_models,
+            commands::minimax_plan::minimax_plan_complete,
+            commands::minimax_plan::minimax_plan_cancel,
+            commands::visuals::render_svg_diagram,
+            commands::visuals::visual_artifact_save,
+            commands::visuals::visual_artifact_get,
+            commands::visuals::visual_artifact_list_by_conversation,
+            commands::visuals::visual_artifact_delete,
         ])
         .build({
             startup_trace::mark("context-construction-start");
@@ -2715,6 +3242,15 @@ pub fn run() {
         .run(|app_handle, event| {
             external_open::on_run_event(&app_handle, &event);
             sync::scheduler::on_run_event(&event);
+            if matches!(&event, tauri::RunEvent::Exit) {
+                if let Some(diag) = diagnostics::global_diagnostics() {
+                    diag.shutdown();
+                }
+                #[cfg(target_os = "linux")]
+                commands::linux_dictation::stop_on_exit();
+                laya_runtime::stop_on_exit();
+                pocket_tts::stop_on_exit(app_handle);
+            }
             audio_lifecycle::on_run_event(&app_handle, &event);
         });
 }

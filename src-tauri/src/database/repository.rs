@@ -358,6 +358,14 @@ impl Repository {
         &self.pool
     }
 
+    /// Begin an immediate write transaction (`BEGIN IMMEDIATE`) with retry on
+    /// `SQLITE_BUSY`. Prefer this over `pool().begin()` for write transactions.
+    pub async fn begin_write(
+        &self,
+    ) -> std::result::Result<crate::database::connection::WriteTransaction, sqlx::Error> {
+        crate::database::connection::begin_write(&self.pool).await
+    }
+
     // Helper to parse file type from string
     fn parse_file_type(s: &str) -> FileType {
         match s {
@@ -944,8 +952,8 @@ impl Repository {
                 total_pages, current_page, current_scroll_percent, current_cfi, current_view_state, category, tags,
                 date_added, date_modified, content_updated_at, date_last_reviewed,
                 extract_count, learning_item_count, priority_rating, priority_slider, priority_score,
-                is_archived, is_favorite, is_dismissed, metadata, cover_image_url, cover_image_source, is_local_only, is_ai_excluded, privacy_version
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
+                is_archived, is_favorite, is_dismissed, metadata, cover_image_url, cover_image_source, is_local_only, is_ai_excluded, privacy_version, next_reading_date
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)
             "#,
         )
         .bind(&document.id)
@@ -980,6 +988,7 @@ impl Repository {
         .bind(document.effective_local_only())
         .bind(document.effective_ai_excluded())
         .bind(document.privacy_version)
+        .bind(document.next_reading_date)
         .execute(&mut **tx)
         .await?;
 
@@ -1683,6 +1692,17 @@ impl Repository {
         before: &chrono::DateTime<chrono::Utc>,
         collection_id: Option<&str>,
     ) -> Result<Vec<Document>> {
+        self.list_due_documents_for_queue_at(before, before, collection_id).await
+    }
+
+    /// Legacy callers may include all of Today; migrated documents use an
+    /// exact eligibility instant even when the legacy preview rounds its day.
+    pub async fn list_due_documents_for_queue_at(
+        &self,
+        before: &chrono::DateTime<chrono::Utc>,
+        now: &chrono::DateTime<chrono::Utc>,
+        collection_id: Option<&str>,
+    ) -> Result<Vec<Document>> {
         let columns = "id, title, file_path, file_type, total_pages, current_page, \
              current_scroll_percent, current_cfi, current_view_state, position_json, \
              progress_percent, category, tags, date_added, date_modified, content_updated_at, date_last_reviewed, \
@@ -1691,55 +1711,55 @@ impl Repository {
              next_reading_date, reading_count, stability, difficulty, reps, total_time_spent, consecutive_count, \
              collection_id";
 
-        let rows = if let Some(cid) = collection_id {
-            // Default-collection scope includes legacy NULL/empty rows and the
-            // real UUID sentinel, mirroring get_due_learning_items exactly.
-            if cid == DEFAULT_COLLECTION_ID || cid == "default" || cid.is_empty() {
-                sqlx::query(&format!(
-                    "SELECT {} FROM documents \
-                     WHERE is_archived = 0 \
-                       AND COALESCE(is_dismissed, 0) = 0 \
-                       AND (collection_id = ? OR collection_id IS NULL OR collection_id = '' OR collection_id = ?) \
-                       AND (next_reading_date IS NULL OR next_reading_date <= ?) \
-                     ORDER BY next_reading_date IS NULL, next_reading_date, date_added DESC",
-                    columns
-                ))
-                .bind(cid)
-                .bind(DEFAULT_COLLECTION_ID)
-                .bind(before)
-                .fetch_all(&self.pool)
-                .await?
-            } else {
-                sqlx::query(&format!(
-                    "SELECT {} FROM documents \
-                     WHERE is_archived = 0 \
-                       AND COALESCE(is_dismissed, 0) = 0 \
-                       AND collection_id = ? \
-                       AND (next_reading_date IS NULL OR next_reading_date <= ?) \
-                     ORDER BY next_reading_date IS NULL, next_reading_date, date_added DESC",
-                    columns
-                ))
-                .bind(cid)
-                .bind(before)
-                .fetch_all(&self.pool)
-                .await?
-            }
-        } else {
-            sqlx::query(&format!(
-                "SELECT {} FROM documents \
-                 WHERE is_archived = 0 \
-                   AND COALESCE(is_dismissed, 0) = 0 \
-                   AND (next_reading_date IS NULL OR next_reading_date <= ?) \
-                 ORDER BY next_reading_date IS NULL, next_reading_date, date_added DESC",
-                columns
-            ))
+        let default_scope = collection_id.is_some_and(|cid| {
+            cid.is_empty() || cid == "default" || cid == DEFAULT_COLLECTION_ID
+        });
+        // One SQLite snapshot supplies both legacy and migrated eligibility.
+        // Only metadata joins the projection; a paused/conflicting owner must
+        // not fall through to the stale legacy date.
+        let query = format!(
+            r#"WITH projected AS (
+               SELECT p.document, COUNT(*) AS copies, MAX(o.writable) AS writable,
+                      MAX(p.state) AS state, MAX(p.release_ms) AS release
+               FROM reading_projection p JOIN reading_owners o ON o.owner = p.owner
+               WHERE o.epoch = 2 AND p.deleted = 0 GROUP BY p.document
+            )
+            SELECT {columns}, projected.copies AS continuation_copies,
+                   projected.release AS continuation_release
+            FROM documents d LEFT JOIN projected ON projected.document = d.id
+            WHERE (?1 IS NULL OR collection_id = ?1 OR
+                   (?2 AND (collection_id IS NULL OR collection_id IN ('', 'default', ?3))))
+              AND CASE WHEN projected.copies IS NULL THEN
+                    is_archived = 0 AND COALESCE(is_dismissed, 0) = 0
+                    AND (next_reading_date IS NULL OR next_reading_date <= ?4)
+                  WHEN projected.copies = 1 AND projected.writable = 1 AND json_valid(projected.state) THEN
+                    json_extract(projected.state, '$.version') = 2
+                    AND json_extract(projected.state, '$.done') = 0
+                    AND json_extract(projected.state, '$.archived') = 0
+                    AND json_extract(projected.state, '$.dismissed') = 0
+                    AND json_extract(projected.state, '$.suspended') = 0
+                    AND json_extract(projected.state, '$.removed') = 0
+                    AND (projected.release IS NULL OR projected.release <= ?5)
+                    AND (json_extract(projected.state, '$.intent.gate.at') IS NULL
+                         OR json_extract(projected.state, '$.intent.gate.at') <= ?5)
+                    AND (json_extract(projected.state, '$.intent.skip') IS NULL
+                         OR json_extract(projected.state, '$.intent.skip') <= ?5)
+                  ELSE 0 END
+            ORDER BY next_reading_date IS NULL, next_reading_date, date_added DESC"#
+        );
+        let rows = sqlx::query(&query)
+            .bind(collection_id)
+            .bind(default_scope)
+            .bind(DEFAULT_COLLECTION_ID)
             .bind(before)
+            .bind(now.timestamp_millis())
             .fetch_all(&self.pool)
-            .await?
-        };
+            .await?;
 
         let mut docs = Vec::new();
         for row in rows {
+            let migrated = row.try_get::<Option<i64>, _>("continuation_copies")?.is_some();
+            let continuation_release = row.try_get::<Option<i64>, _>("continuation_release")?;
             let file_type: String = row.get("file_type");
             let tags_json: String = row.get("tags");
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
@@ -1778,16 +1798,20 @@ impl Repository {
                     .flatten()
                     .map(|v| v != 0)
                     .unwrap_or(false),
-                is_archived: row.get("is_archived"),
+                is_archived: !migrated && row.get("is_archived"),
                 is_favorite: row.get("is_favorite"),
-                is_dismissed: row.try_get("is_dismissed").unwrap_or(false),
+                is_dismissed: !migrated && row.try_get("is_dismissed").unwrap_or(false),
                 is_local_only: row.try_get("is_local_only")?,
                 is_ai_excluded: row.try_get("is_ai_excluded")?,
                 privacy_version: row.try_get("privacy_version")?,
                 metadata: None,
                 cover_image_url: None,
                 cover_image_source: None,
-                next_reading_date: row.try_get("next_reading_date").ok(),
+                next_reading_date: if migrated {
+                    continuation_release.and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+                } else {
+                    row.try_get("next_reading_date").ok()
+                },
                 reading_count: row.try_get("reading_count").unwrap_or(0),
                 stability: row.try_get("stability").ok(),
                 difficulty: row.try_get("difficulty").ok(),
@@ -1824,7 +1848,8 @@ impl Repository {
                 is_archived = ?10, is_favorite = ?11,
                 total_pages = COALESCE(?12, total_pages),
                 is_local_only = MAX(is_local_only, ?14),
-                is_ai_excluded = MAX(is_ai_excluded, ?15)
+                is_ai_excluded = MAX(is_ai_excluded, ?15),
+                interval_modifier = ?16
             WHERE id = ?13
             "#,
         )
@@ -1843,6 +1868,11 @@ impl Repository {
         .bind(id)
         .bind(updates.effective_local_only())
         .bind(updates.effective_ai_excluded())
+        .bind(if updates.interval_modifier.is_finite() && updates.interval_modifier > 0.0 {
+            updates.interval_modifier
+        } else {
+            1.0
+        })
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1854,7 +1884,7 @@ impl Repository {
         let updated = Self::journal_document_fields(
             &mut tx,
             id,
-            &["content", "position", "tags", "priority", "flags"],
+            &["content", "position", "tags", "priority", "flags", "schedule"],
         )
         .await?;
         tx.commit().await?;
@@ -2506,11 +2536,36 @@ impl Repository {
         // Keep the profile-scoped lexical aggregate usable after source
         // deletion. Occurrences retain their compact identity for sync and
         // retention cleanup, but no longer claim that the source is live.
+        let now_ts = Utc::now().timestamp();
+        let retention_ts = now_ts + 30 * 24 * 3600;
         sqlx::query(
-            "UPDATE language_occurrences SET orphan_state = 'orphaned', orphaned_at = ?1
-             WHERE document_id = ?2 AND orphan_state = 'live'",
+            "UPDATE language_occurrences
+             SET orphan_state = 'orphaned',
+                 orphaned_at = ?1,
+                 retention_expires_at = COALESCE(retention_expires_at, ?2)
+             WHERE document_id = ?3 AND orphan_state = 'live'",
         )
-        .bind(Utc::now().timestamp())
+        .bind(now_ts)
+        .bind(retention_ts)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM language_profile_associations WHERE content_type = 'document' AND content_id = ?1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM language_recommendation_candidates WHERE source_id = ?1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE language_audio_alignments SET status = 'stale', updated_at = ?1 WHERE source_id = ?2",
+        )
+        .bind(now_ts)
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -2662,10 +2717,8 @@ impl Repository {
         // element_tree node, in the same transaction so a failure rolls both
         // back. Documents register a root node on import (see create_document),
         // so the parent always exists for a real extract.
-        let doc_node = find_node_id_pool(&self.pool, ElementKind::Document, &extract.document_id)
-            .await
-            .ok()
-            .flatten();
+        let doc_node = find_node_id_in_tx(&mut tx, ElementKind::Document, &extract.document_id)
+            .await?;
         if let Some(parent_id) = doc_node {
             let created_at = extract.date_created.to_rfc3339();
             register_node_in_tx(
@@ -2916,6 +2969,43 @@ impl Repository {
         let updated =
             Self::journal_extract_fields(&mut tx, &extract.id, &["content", "tags", "schedule"])
                 .await?;
+        tx.commit().await?;
+        notify_after_commit();
+        Ok(updated)
+    }
+
+    /// Update a PDF sidecar in place, preserving the source geometry and learning links.
+    pub async fn update_pdf_annotation(
+        &self,
+        patch: crate::commands::extract::PdfAnnotationPatch,
+    ) -> Result<Extract> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT selection_context, date_modified FROM extracts WHERE id = ?1 AND document_id = ?2",
+        )
+        .bind(&patch.id)
+        .bind(&patch.document_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| PlethoraError::NotFound("PDF annotation".into()))?;
+        let modified: chrono::DateTime<Utc> = row.try_get("date_modified")?;
+        if modified != patch.expected_modified_at {
+            return Err(PlethoraError::Validation("The annotation changed. Reopen it and try again.".into()));
+        }
+        let raw: Option<String> = row.try_get("selection_context")?;
+        let context = patch.update_context(raw.as_deref())?;
+        sqlx::query(
+            "UPDATE extracts SET selection_context = ?1, notes = COALESCE(?2, notes), +             highlight_color = COALESCE(?3, highlight_color), date_modified = ?4 +             WHERE id = ?5 AND document_id = ?6",
+        )
+        .bind(context)
+        .bind(&patch.note)
+        .bind(&patch.color)
+        .bind(Utc::now())
+        .bind(&patch.id)
+        .bind(&patch.document_id)
+        .execute(&mut *tx)
+        .await?;
+        let updated = Self::journal_extract_fields(&mut tx, &patch.id, &["content"]).await?;
         tx.commit().await?;
         notify_after_commit();
         Ok(updated)
@@ -4629,6 +4719,37 @@ impl Repository {
         )
         .await?;
 
+        let learning_event_input = crate::models::learning_event::AppendLearningEventInput {
+            idempotency_key: format!("review_committed:{}", review_result_id),
+            event_type: crate::models::learning_event::LearningEventType::ReviewCommitted,
+            actor: Some("user".to_string()),
+            surface: "review".to_string(),
+            session_id: session_id.map(|s| s.to_string()),
+            goal_id: None,
+            entity_kind: "learning_item".to_string(),
+            entity_id: item.id.clone(),
+            document_id: item.document_id.clone(),
+            is_local_only: None,
+            is_ai_excluded: None,
+            payload: serde_json::json!({
+                "reviewResultId": review_result_id,
+                "rating": rating,
+                "timeTaken": time_taken,
+                "newDueDate": item.due_date.to_rfc3339(),
+                "newInterval": item.interval,
+                "newEaseFactor": item.ease_factor,
+                "algorithmType": item.algorithm_type,
+                "state": state_str,
+            }),
+            occurred_at: Some(reviewed_at.to_rfc3339()),
+            retracts_event_id: None,
+        };
+        crate::database::LearningEventRepository::append_learning_event_tx(
+            &mut tx,
+            &learning_event_input,
+        )
+        .await?;
+
         tx.commit().await?;
         notify_after_commit();
         Ok(())
@@ -5203,6 +5324,38 @@ impl Repository {
             &review_clock,
             &device_id,
             &["schedule".to_string()],
+        )
+        .await?;
+
+        let learning_event_input = crate::models::learning_event::AppendLearningEventInput {
+            idempotency_key: format!("review_committed:{}", review_result_id),
+            event_type: crate::models::learning_event::LearningEventType::ReviewCommitted,
+            actor: Some("user".to_string()),
+            surface: "review".to_string(),
+            session_id: session_id.map(|s| s.to_string()),
+            goal_id: None,
+            entity_kind: "learning_item".to_string(),
+            entity_id: item.id.clone(),
+            document_id: item.document_id.clone(),
+            is_local_only: None,
+            is_ai_excluded: None,
+            payload: serde_json::json!({
+                "reviewResultId": review_result_id,
+                "rating": rating,
+                "timeTaken": time_taken,
+                "newDueDate": item.due_date.to_rfc3339(),
+                "newInterval": item.interval,
+                "newEaseFactor": item.ease_factor,
+                "algorithmType": item.algorithm_type,
+                "state": state_str,
+                "arenaCommitId": provenance.arena_commit_id,
+            }),
+            occurred_at: Some(reviewed_at.to_rfc3339()),
+            retracts_event_id: None,
+        };
+        crate::database::LearningEventRepository::append_learning_event_tx(
+            &mut tx,
+            &learning_event_input,
         )
         .await?;
 
@@ -8400,6 +8553,41 @@ impl Repository {
     }
 
     pub async fn delete_podcast_feed(&self, id: &str) -> Result<()> {
+        let now_ts = Utc::now().timestamp();
+        let retention_ts = now_ts + 30 * 24 * 3600;
+        let episode_ids: Vec<String> = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM podcast_episodes WHERE feed_id = ?1",
+        )
+        .bind(id)
+        .fetch_all(self.pool())
+        .await
+        .unwrap_or_default();
+        for media_id in &episode_ids {
+            let _ = sqlx::query(
+                "UPDATE language_occurrences
+                 SET orphan_state = 'orphaned', orphaned_at = ?1,
+                     retention_expires_at = COALESCE(retention_expires_at, ?2)
+                 WHERE media_id = ?3 AND orphan_state = 'live'",
+            )
+            .bind(now_ts)
+            .bind(retention_ts)
+            .bind(media_id)
+            .execute(self.pool())
+            .await;
+            let _ = sqlx::query(
+                "DELETE FROM language_profile_associations WHERE content_type = 'media' AND content_id = ?1",
+            )
+            .bind(media_id)
+            .execute(self.pool())
+            .await;
+            let _ = sqlx::query(
+                "UPDATE language_audio_alignments SET status = 'stale', updated_at = ?1 WHERE media_id = ?2",
+            )
+            .bind(now_ts)
+            .bind(media_id)
+            .execute(self.pool())
+            .await;
+        }
         sqlx::query("DELETE FROM podcast_feeds WHERE id = ?")
             .bind(id)
             .execute(self.pool())
@@ -8475,8 +8663,9 @@ impl Repository {
             INSERT OR IGNORE INTO podcast_episodes (
                 id, feed_id, guid, title, description, published_date,
                 duration, audio_url, audio_type, file_size, image_url,
-                link, played, playback_position, date_added
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0.0, ?13)
+                link, played, playback_position, date_added,
+                chapters_url, chapters_type
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0.0, ?13, ?14, ?15)
             "#,
         )
         .bind(&id)
@@ -8492,8 +8681,24 @@ impl Repository {
         .bind(&episode.image_url)
         .bind(&episode.link)
         .bind(&now)
+        .bind(&episode.chapters_url)
+        .bind(&episode.chapters_type)
         .execute(self.pool())
         .await?;
+
+        if !episode.inline_chapters.is_empty() {
+            let mut chaps = episode.inline_chapters.clone();
+            for (idx, ch) in chaps.iter_mut().enumerate() {
+                ch.episode_id = id.clone();
+                if ch.id.is_empty() {
+                    ch.id = format!("{}:inline:{}", id, idx);
+                }
+            }
+            let _ = self.upsert_podcast_chapters(&id, &chaps).await;
+            let _ = self
+                .update_episode_chapters_source(&id, &chaps[0].source)
+                .await;
+        }
         Ok(())
     }
 
@@ -8548,17 +8753,21 @@ impl Repository {
                 PlethoraError::Internal(format!("Failed to begin transaction: {}", e))
             })?;
 
+        let mut inline_chapters_to_save: Vec<(String, Vec<crate::models::PodcastChapter>)> =
+            Vec::new();
+
         for episode in episodes {
             let id = uuid::Uuid::new_v4().to_string();
             let now = Utc::now().to_rfc3339();
 
-            sqlx::query(
+            let res = sqlx::query(
                 r#"
                 INSERT OR IGNORE INTO podcast_episodes (
                     id, feed_id, guid, title, description, published_date,
                     duration, audio_url, audio_type, file_size, image_url,
-                    link, played, playback_position, date_added
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0.0, ?13)
+                    link, played, playback_position, date_added,
+                    chapters_url, chapters_type
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0.0, ?13, ?14, ?15)
                 "#,
             )
             .bind(&id)
@@ -8574,13 +8783,32 @@ impl Repository {
             .bind(&episode.image_url)
             .bind(&episode.link)
             .bind(&now)
+            .bind(&episode.chapters_url)
+            .bind(&episode.chapters_type)
             .execute(&mut *tx)
             .await?;
+
+            if res.rows_affected() > 0 && !episode.inline_chapters.is_empty() {
+                let mut chaps = episode.inline_chapters.clone();
+                for (idx, ch) in chaps.iter_mut().enumerate() {
+                    ch.episode_id = id.clone();
+                    if ch.id.is_empty() {
+                        ch.id = format!("{}:inline:{}", id, idx);
+                    }
+                }
+                inline_chapters_to_save.push((id, chaps));
+            }
         }
 
         tx.commit()
             .await
             .map_err(|e| PlethoraError::Internal(format!("Failed to commit bulk insert: {}", e)))?;
+
+        for (ep_id, chaps) in inline_chapters_to_save {
+            let source = chaps[0].source.clone();
+            let _ = self.upsert_podcast_chapters(&ep_id, &chaps).await;
+            let _ = self.update_episode_chapters_source(&ep_id, &source).await;
+        }
 
         Ok(())
     }
@@ -9646,6 +9874,8 @@ fn map_row_to_podcast_episode(row: &SqliteRow) -> PodcastEpisode {
         clean_transcript_id: row.try_get("clean_transcript_id").ok().flatten(),
         chapters_source: row.try_get("chapters_source").ok().flatten(),
         ad_free_duration_ms: row.try_get("ad_free_duration_ms").ok().flatten(),
+        chapters_url: row.try_get("chapters_url").ok().flatten(),
+        chapters_type: row.try_get("chapters_type").ok().flatten(),
     }
 }
 
@@ -9766,6 +9996,33 @@ mod tests {
             .set_rss_user_preferences(None, None, parse(serde_json::json!({"line_height":9})))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn reading_queue_projection_replaces_stale_legacy_due_date() {
+        let repo = setup_repo().await;
+        let now = chrono::DateTime::<Utc>::from_timestamp_millis(1797076800000).unwrap();
+        let release = now + chrono::Duration::milliseconds(1);
+        let document = repo.create_document(&Document::new(
+            "Migrated fixture".to_string(), "/tmp/reading-fixture.pdf".to_string(), FileType::Pdf,
+        )).await.unwrap();
+        let mut state = crate::algorithms::reading_continuation::State::default();
+        state.intent.gate = Some(crate::algorithms::reading_continuation::calendar::Gate {
+            at: release.timestamp_millis(), day: "2026-12-12".into(), zone: "UTC".into(),
+        });
+        sqlx::query("INSERT INTO reading_owners(owner,actor,epoch,writable) VALUES ('test-user','device',2,1)")
+            .execute(repo.pool()).await.unwrap();
+        sqlx::query(r#"INSERT INTO reading_projection(owner,document,generation,state,heads,ticket,release_ms) VALUES ('test-user',?,'g',?,'{}','["0","seed","1"]',?)"#)
+            .bind(&document.id).bind(serde_json::to_string(&state).unwrap()).bind(release.timestamp_millis())
+            .execute(repo.pool()).await.unwrap();
+        let tomorrow = now + chrono::Duration::days(1);
+        assert!(repo.list_due_documents_for_queue_at(&tomorrow, &now, None).await.unwrap().is_empty());
+        let ready = repo.list_due_documents_for_queue_at(&tomorrow, &release, None).await.unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, document.id);
+        assert_eq!(ready[0].next_reading_date, Some(release));
+        sqlx::query("UPDATE reading_owners SET writable = 0").execute(repo.pool()).await.unwrap();
+        assert!(repo.list_due_documents_for_queue_at(&tomorrow, &release, None).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -10559,6 +10816,7 @@ mod tests {
         doc.tags = vec!["tag1".to_string(), "tag2".to_string()];
         doc.category = Some("science".to_string());
         doc.priority_rating = 3;
+        doc.next_reading_date = Some("2031-04-08T09:00:00Z".parse().unwrap());
         let created = repo.create_document(&doc).await.expect("create");
         let read = repo
             .get_document(&created.id)
@@ -10572,6 +10830,7 @@ mod tests {
         assert_eq!(read.tags, vec!["tag1".to_string(), "tag2".to_string()]);
         assert_eq!(read.category.as_deref(), Some("science"));
         assert_eq!(read.priority_rating, 3);
+        assert_eq!(read.next_reading_date, doc.next_reading_date);
         // create_document goes through the default (priority_explicitly_set = 0);
         // only update_document_priority flips it to true.
         assert!(!read.priority_explicitly_set);

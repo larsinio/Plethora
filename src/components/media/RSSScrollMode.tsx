@@ -21,6 +21,7 @@ import { emitUserInteraction } from "../../lib/feedback/orchestrator";
  */
 
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useEmbeddedImageViewer } from "../viewer/useEmbeddedImageViewer";
 import {
   ArrowCounterClockwise,
   ArrowLeft,
@@ -57,6 +58,7 @@ import {
   getArticleFullContent,
   fetchArticleFullContent,
 } from "../../api/rss";
+import { loadSmartFeedScrollItems } from "./smartFeeds/loadSmartFeedScrollItems";
 import { getFoldersAuto } from "../../api/rss-folders";
 import { getReadingListsAuto } from "../../api/rss-reading-lists";
 import { type ScrollFeedScope, ALL_FEEDS_SCOPE } from "../../api/rss-scroll-scope";
@@ -96,6 +98,7 @@ import {
 import { TrainingMenu } from "./TrainingMenu";
 import { useClassifiersStore, getTrainedSentiment } from "../../stores/classifiersStore";
 import { handleVolumeRockerNavigation } from "../../utils/volumeRockerNavigation";
+import { playDocumentRatedSound } from "../../utils/soundService";
 
 interface RSSScrollItem {
   feed: Feed;
@@ -204,6 +207,7 @@ function calculateEngagementScore(item: RSSScrollItem): number {
  */
 async function resolveScopeFeedIds(scope: ScrollFeedScope, allSubscribed: Feed[]): Promise<string[]> {
   switch (scope.kind) {
+    case "smartFeed":
     case "all":
       return allSubscribed.map((f) => f.id);
     case "folder": {
@@ -290,6 +294,12 @@ export function RSSScrollMode({
     setIsImageExpanded(settings.rssQueue.showCoverImage ?? false);
   }, [renderedIndex, settings.rssQueue.showCoverImage]);
   const contentRef = useRef<HTMLDivElement>(null);
+  const [proseRoot, setProseRoot] = useState<HTMLDivElement | null>(null);
+  const setProseRef = useCallback((el: HTMLDivElement | null) => {
+    contentRef.current = el;
+    setProseRoot(el);
+  }, []);
+  const imageViewer = useEmbeddedImageViewer(proseRoot, contentRef);
   const selectedTextRef = useRef("");
   const containerRef = useRef<HTMLDivElement>(null);
   const lastScrollTime = useRef(0);
@@ -442,14 +452,16 @@ export function RSSScrollMode({
       // Stale ids (a feed that was unsubscribed) are dropped silently here,
       // since we only keep feeds that exist in the subscribed set.
       let scopedFeeds: Feed[] = allSubscribed;
-      if (scope.kind !== "all") {
+      if (scope.kind !== "all" && scope.kind !== "smartFeed") {
         const allowedIds = await resolveScopeFeedIds(scope, allSubscribed);
         const allowed = new Set(allowedIds);
         scopedFeeds = allSubscribed.filter((f) => allowed.has(f.id));
       }
 
       let allItems: RSSScrollItem[] = [];
-      scopedFeeds.forEach((feed) => {
+      if (scope.kind === "smartFeed") {
+        allItems = await loadSmartFeedScrollItems(scope.smartFeedId, allSubscribed);
+      } else scopedFeeds.forEach((feed) => {
         feed.items.forEach((item, idx) => {
           allItems.push({
             feed,
@@ -458,6 +470,8 @@ export function RSSScrollMode({
           });
         });
       });
+
+      if (cancelled) return;
 
       // If initialFeedId is specified, prioritize items from that feed
       if (initialFeedId) {
@@ -720,7 +734,13 @@ export function RSSScrollMode({
 
   // Mouse wheel scroll detection
   useEffect(() => {
+    if (useSettingsStore.getState().settings.scrollQueue.wheelNavigationEnabled === false) {
+      return;
+    }
     const handleWheel = (e: WheelEvent) => {
+      if (useSettingsStore.getState().settings.scrollQueue.wheelNavigationEnabled === false) {
+        return;
+      }
       // Do not navigate while user is selecting text.
       if (hasActiveSelectionInContent()) {
         return;
@@ -1008,6 +1028,7 @@ export function RSSScrollMode({
       // Mark as read (but don't remove favorites from scroll list)
       try {
         await markItemReadAuto(feedId, itemId, true);
+        playDocumentRatedSound(3);
       } catch (error) {
         console.warn("Failed to mark as read:", error);
       }
@@ -1347,11 +1368,16 @@ export function RSSScrollMode({
             // Reload feeds to restore items
             const loadedFeeds = await getSubscribedFeedsAuto();
             let allItems: RSSScrollItem[] = [];
-            loadedFeeds.forEach((feed) => {
-              feed.items.forEach((item, idx) => {
-                allItems.push({ feed, item, index: idx });
+            if (scope.kind === "smartFeed") {
+              allItems = await loadSmartFeedScrollItems(scope.smartFeedId, loadedFeeds);
+            } else {
+              const allowed = new Set(await resolveScopeFeedIds(scope, loadedFeeds));
+              loadedFeeds.filter((feed) => allowed.has(feed.id)).forEach((feed) => {
+                feed.items.forEach((item, idx) => {
+                  allItems.push({ feed, item, index: idx });
+                });
               });
-            });
+            }
             allItems.sort((a, b) => calculateEngagementScore(b) - calculateEngagementScore(a));
             const interleaved = interleaveFeedItems(allItems);
             setScrollItems(interleaved);
@@ -1369,7 +1395,7 @@ export function RSSScrollMode({
       setIsMarkingAllRead(false);
       setShowMarkAllConfirm(false);
     }
-  }, [visibleScrollItems, readItems, toast]);
+  }, [visibleScrollItems, readItems, toast, scope]);
 
   // Enhanced favorite toggle with animation
   const handleToggleFavoriteAnimated = useCallback(
@@ -1975,7 +2001,10 @@ export function RSSScrollMode({
               </button>
               {/* Mark as read / Auto-read toggle */}
               <button
-                onClick={() => handleMarkRead(currentItem.feed.id, currentItem.item.id, true)}
+                onClick={() => {
+                  playDocumentRatedSound(3);
+                  void handleMarkRead(currentItem.feed.id, currentItem.item.id, true);
+                }}
                 className={cn(
                   "p-1.5 md:p-2 rounded-lg transition-all duration-200 relative",
                   autoReadMode
@@ -2270,7 +2299,7 @@ export function RSSScrollMode({
                 </div>
               ) : (
                 <div
-                  ref={contentRef}
+                  ref={setProseRef}
                   data-paper-surface={(!preferences?.theme_mode || preferences.theme_mode === "system") ? "reading" : undefined}
             style={rssReadingStyle(preferences, appearance)}
                   className="rss-reading-prose rss-reading-width flex-1 min-h-0 overflow-y-auto rss-article-content prose prose-base md:prose-lg max-w-none dark:prose-invert select-text pb-2"
@@ -2764,6 +2793,7 @@ export function RSSScrollMode({
           </div>
         </div>
       )}
+      {imageViewer.viewerOverlay}
     </div>
   );
 }

@@ -64,6 +64,7 @@ export interface StudyPlanGraphViewProps {
   planDetail: StudyPlanDetail;
   nodes: StudyPlanVersionNode[];
   prerequisites: PlanPrerequisite[];
+  personalPrerequisites?: PlanPrerequisite[];
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string | null) => void;
   onChangeNodes: (nodes: StudyPlanVersionNode[]) => void;
@@ -72,6 +73,11 @@ export interface StudyPlanGraphViewProps {
   onChangeActivity: (nodeId: string, activity: NodeActivity) => void;
   onStartLesson: (nodeId: string) => void;
   onStartPractice?: (nodeId: string) => void;
+  onStartIndependentPractice?: (nodeId: string) => void;
+  canStartIndependentPractice?: (nodeId: string) => boolean;
+  readingActionLabel?: (nodeId: string, documentId?: string) => string | undefined;
+  onOpenReading?: (nodeId: string, documentId?: string) => void;
+  readingBusy?: boolean;
   onOpenSource: (refId: string, resolution?: StudySourceResolution) => void;
   isReadOnly: boolean;
   mode?: OutlineViewMode;
@@ -118,6 +124,7 @@ export const StudyPlanGraphView: React.FC<StudyPlanGraphViewProps> = ({
   planDetail,
   nodes,
   prerequisites,
+  personalPrerequisites,
   selectedNodeId,
   onSelectNode,
   onChangeNodes,
@@ -126,6 +133,11 @@ export const StudyPlanGraphView: React.FC<StudyPlanGraphViewProps> = ({
   onChangeActivity,
   onStartLesson,
   onStartPractice,
+  onStartIndependentPractice,
+  canStartIndependentPractice,
+  readingActionLabel,
+  onOpenReading,
+  readingBusy,
   onOpenSource,
   isReadOnly,
   mode = 'graph',
@@ -202,7 +214,7 @@ export const StudyPlanGraphView: React.FC<StudyPlanGraphViewProps> = ({
     () =>
       projectStudyPlanGraph({
         nodes,
-        prerequisites,
+        prerequisites: personalPrerequisites?.length ? [...prerequisites,...personalPrerequisites] : prerequisites,
         activityByNodeId: planDetail.activityByNodeId,
         sourceRefs: planDetail.sourceRefs,
         knowledgeAuthority: planDetail.version.knowledgeAuthority,
@@ -213,6 +225,7 @@ export const StudyPlanGraphView: React.FC<StudyPlanGraphViewProps> = ({
     [
       nodes,
       prerequisites,
+      personalPrerequisites,
       planDetail.activityByNodeId,
       planDetail.sourceRefs,
       planDetail.version.knowledgeAuthority,
@@ -824,6 +837,8 @@ export const StudyPlanGraphView: React.FC<StudyPlanGraphViewProps> = ({
     ? sourceNodeById[selectedSourceNodeId] ?? null
     : null;
   const selectedEdge = selectedEdgeId ? edgeById[selectedEdgeId] ?? null : null;
+  const personalEdge = selectedEdge && personalPrerequisites?.some(row =>
+    row.prerequisiteNodeId === selectedEdge.prerequisiteNodeId && row.dependentNodeId === selectedEdge.dependentNodeId);
   const editingRawNode = editingNodeId
     ? nodes.find((n) => n.nodeId === editingNodeId) ?? null
     : null;
@@ -1160,7 +1175,7 @@ export const StudyPlanGraphView: React.FC<StudyPlanGraphViewProps> = ({
                     color: tokens.onPrimaryContainer,
                   }}
                 >
-                  {getEdgeSupportLabel(selectedEdge.support)}
+                  {personalEdge ? t("studyPlans.adaptiveGraph.personal") : getEdgeSupportLabel(selectedEdge.support)}
                 </span>
                 {selectedEdge.sourceRefIds.length > 0 && (
                   <span className="text-[11px]" style={{ color: tokens.textMuted }}>
@@ -1175,7 +1190,7 @@ export const StudyPlanGraphView: React.FC<StudyPlanGraphViewProps> = ({
                 {selectedEdge.rationale || t('studyPlans.graph.edgeNoRationale')}
               </p>
 
-              {!isReadOnly && (
+              {!isReadOnly && !personalEdge && (
                 <button
                   type="button"
                   onClick={() =>
@@ -1248,6 +1263,11 @@ export const StudyPlanGraphView: React.FC<StudyPlanGraphViewProps> = ({
             onOpenEditDrawer={(id) => setEditingNodeId(id)}
             onStartLesson={onStartLesson}
             onStartPractice={onStartPractice}
+            onStartIndependentPractice={onStartIndependentPractice}
+            canStartIndependentPractice={canStartIndependentPractice}
+            readingActionLabel={readingActionLabel}
+            onOpenReading={onOpenReading}
+            readingBusy={readingBusy}
             onOpenSource={onOpenSource}
             onToggleHighlight={handleToggleHighlight}
             onAddPrerequisite={handleAddPrerequisite}

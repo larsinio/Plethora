@@ -1,9 +1,49 @@
 import { Brain, CaretDown, Check, CircleNotch } from "@phosphor-icons/react";
 import DOMPurify from "dompurify";
-import { useMemo } from "react";
+import { Fragment, memo, useMemo, useRef } from "react";
 import { useI18n } from "../../lib/i18n";
 import { renderMarkdown } from "../../utils/markdown";
 import { parseAssistantThinking } from "../../utils/assistantThinking";
+
+import { splitInlineVisualsV2, type InlineVisualPartV2 } from "../../lib/visuals/agent/protocol";
+import { UniversalDiagramCard } from "../visuals/UniversalDiagramCard";
+import "../study-plans/lessons/visualLesson.css";
+
+function InlineDiagram({
+  part,
+  conversationId,
+  messageId,
+  streaming,
+}: {
+  part: Exclude<InlineVisualPartV2, { type: "text" }>;
+  conversationId?: string;
+  messageId?: string;
+  streaming: boolean;
+}) {
+  if (part.type === "visual") {
+    return (
+      <UniversalDiagramCard
+        legacyVisual={part.visual}
+        partial={part.partial}
+        streaming={streaming}
+        conversationId={conversationId}
+        messageId={messageId}
+      />
+    );
+  }
+  return (
+    <UniversalDiagramCard
+      legacyVisual={part.payload?.kind === "specialized" ? part.payload.specialized : undefined}
+      payload={part.payload}
+      title={part.title}
+      description={part.description}
+      partial={part.partial}
+      streaming={streaming}
+      conversationId={conversationId}
+      messageId={messageId}
+    />
+  );
+}
 
 export type AssistantThinkingStatus = "running" | "complete" | "interrupted";
 
@@ -17,25 +57,32 @@ interface AssistantResponseContentProps {
   /** Keep plain-text chat surfaces plain while still showing the disclosure. */
   markdown?: boolean;
   className?: string;
+  conversationId?: string;
+  messageId?: string;
 }
 
 function ResponseBody({
+  isAnswer,
   onTimestampClick,
   content,
   markdown,
   className,
 }: {
+  isAnswer?: boolean;
   content: string;
   onTimestampClick?: (seconds: number) => void;
   markdown: boolean;
   className: string;
 }) {
-  const html = useMemo(() => {
-    if (!markdown && !onTimestampClick) return "";
+  const hasTimestamps = Boolean(onTimestampClick);
+  // React replaces the text nodes when the inner HTML prop changes identity.
+  // Keep the prop stable while opening menus or updating the seek callback.
+  const innerHtml = useMemo(() => {
+    if (!markdown && !hasTimestamps) return undefined;
     const root = document.createElement("div");
-    if (markdown) root.innerHTML = DOMPurify.sanitize(renderMarkdown(content));
+    if (markdown) root.innerHTML = DOMPurify.sanitize(renderMarkdown(content, { mathOutput: "mathml" }));
     else root.textContent = content;
-    if (onTimestampClick) {
+    if (hasTimestamps) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       const nodes: Text[] = [];
       while (walker.nextNode()) nodes.push(walker.currentNode as Text);
@@ -55,31 +102,34 @@ function ResponseBody({
         if (last) { fragment.append(text.slice(last)); node.replaceWith(fragment); }
       }
     }
-    return root.innerHTML;
-  }, [content, markdown, onTimestampClick]);
+    return { __html: root.innerHTML };
+  }, [content, markdown, hasTimestamps]);
 
   if (!content) return null;
-  return markdown || onTimestampClick ? (
-    <div className={`${className} ${markdown ? "" : "whitespace-pre-wrap"}`} onClick={(event) => {
+  return innerHtml ? (
+    <div data-assistant-answer={isAnswer} className={`${className} ${markdown ? "" : "whitespace-pre-wrap"}`} onClick={(event) => {
       const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-seconds]");
       if (button) onTimestampClick?.(Number(button.dataset.seconds));
-    }} dangerouslySetInnerHTML={{ __html: html }} />
+    }} dangerouslySetInnerHTML={innerHtml} />
   ) : (
-    <div className={`${className} whitespace-pre-wrap`}>{content}</div>
+    <div data-assistant-answer={isAnswer} className={`${className} whitespace-pre-wrap`}>{content}</div>
   );
 }
 
-export function AssistantResponseContent({
+export const AssistantResponseContent = memo(function AssistantResponseContent({
   onTimestampClick,
   content,
   thinking,
   status = "complete",
   markdown = true,
   className = "",
+  conversationId,
+  messageId,
 }: AssistantResponseContentProps) {
   const { t } = useI18n();
   const parsed = useMemo(() => parseAssistantThinking(content), [content]);
   const answer = thinking === undefined ? parsed.answer : content;
+  const visualParts = useMemo(() => splitInlineVisualsV2(answer), [answer]);
   const thinkingText = thinking ?? parsed.thinking;
   const showDisclosure = thinkingText.length > 0 || (thinking === undefined && parsed.hasThinking);
   const statusLabel = status === "running"
@@ -115,7 +165,10 @@ export function AssistantResponseContent({
           </div>
         </details>
       )}
-      <ResponseBody onTimestampClick={onTimestampClick} content={answer} markdown={markdown} className={bodyClassName} />
+      {visualParts.map((part,index)=><Fragment key={index}>{part.type==='text'
+        ? <ResponseBody isAnswer onTimestampClick={onTimestampClick} content={part.content} markdown={markdown} className={bodyClassName}/>
+        : <InlineDiagram part={part} conversationId={conversationId} messageId={messageId} streaming={status === 'running'} />
+      }</Fragment>)}
     </>
   );
-}
+});

@@ -1,8 +1,10 @@
+import { createPortal } from "react-dom";
 import { resolveRequestPolicy } from "../../api/llm/policy";
 import { scopedBodyTokenBudget } from "../../utils/scopedContextBudget";
 import { enforceAssistantPrivacyAndConsent } from "../../lib/ai/assistant/privacyGate";
 import { safeCardCreationError } from "../../features/assistant/chatFlashcardArtifacts";
 import { resolveAssistantSource } from "../../lib/ai/assistant/sourceEnvelope";
+import { eventMatchesCombo, getShortcutCombo } from "../common/KeyboardShortcuts";
 /**
  * FlashcardStudioModal - AI-Powered Flashcard Creation Studio
  * 
@@ -36,6 +38,7 @@ import {
   AlignLeft,
   BookOpen,
   Brain,
+  CardsThree,
   CaretRight,
   ChartBar,
   ChatCircle,
@@ -59,6 +62,7 @@ import {
   PencilSimple,
   Plus,
   Quotes,
+  Square,
   Sparkle,
   Tag,
   TextAa,
@@ -69,12 +73,16 @@ import {
 } from "@phosphor-icons/react";
 import {
   createLearningItem,
+  getAllLearningItems,
   getLearningItemsByAcceptanceKey,
   generateLearningItemsFromExtract,
   type CreateLearningItemInput,
 } from "../../api/learning-items";
+import { createLanguageMemorizationLink } from "../../api/languageKnowledge";
+import { languageDraftKey, type LanguageDraftItemType } from "../../lib/languageSrs";
 import { getExtracts, type Extract } from "../../api/extracts";
-import { chatWithContext, type LLMMessage } from "../../api/llm";
+import { streamChatWithContext, type LLMMessage } from "../../api/llm";
+import { AssistantAnswerStreamFilter } from "../../lib/ai/assistant/answerStreamFilter";
 import {
   notebooklmGenerateArtifact,
   notebooklmGetSettings,
@@ -229,6 +237,28 @@ export interface FlashcardStudioModalProps {
   seed?: FlashcardStudioSeed | null;
 }
 
+export interface FlashcardStudioLanguageProvenance {
+  profileId?: string;
+  lexicalEntryId?: string;
+  phraseId?: string;
+  sentenceId?: string;
+  languageTag?: string;
+  translatedSentence?: string;
+  reading?: string;
+  partOfSpeech?: string;
+  mediaStartMs?: number;
+  mediaEndMs?: number;
+  /** Original-media range carried through to SRS draft provenance. */
+  mediaRange?: { mediaId: string; startMs: number; endMs: number };
+  draftKey?: string;
+  itemType?: LanguageDraftItemType;
+  sourceAnchor?: unknown;
+  sourceFingerprint?: string;
+  origin?: string;
+  providerId?: string;
+  providerVersion?: string;
+}
+
 export interface FlashcardStudioSeed {
   key: string;
   documentId?: string | null;
@@ -243,10 +273,24 @@ export interface FlashcardStudioSeed {
   linkedExtractId?: string;
   /** Tag applied to the next created flashcard (e.g. from `:deck <name>`). */
   deckTag?: string;
-  languageProvenance?: { profileId?: string; sourceAnchor?: unknown; sourceFingerprint?: string; origin?: string };
+  languageProvenance?: FlashcardStudioLanguageProvenance;
   initialQuestion?: string;
   initialAnswer?: string;
   initialTags?: string[];
+}
+
+function formatLanguageSeedAnswer(provenance: FlashcardStudioLanguageProvenance): string {
+  const parts: string[] = [];
+  if (provenance.translatedSentence?.trim()) {
+    parts.push(provenance.translatedSentence.trim());
+  }
+  const meta: string[] = [];
+  if (provenance.reading?.trim()) meta.push(`Reading: ${provenance.reading.trim()}`);
+  if (provenance.partOfSpeech?.trim()) meta.push(`POS: ${provenance.partOfSpeech.trim()}`);
+  if (meta.length > 0) {
+    parts.push(meta.join(" · "));
+  }
+  return parts.join("\n");
 }
 
 interface QuickTemplate {
@@ -267,6 +311,13 @@ interface GenerationHistoryItem {
 }
 
 const HISTORY_KEY = "flashcard-studio-history";
+const CHAT_STATUS_KEYS = {
+  preparing: "assistant.chatStatus.preparing",
+  sources: "assistant.chatStatus.sources",
+  model: "assistant.chatStatus.model",
+  tools: "assistant.chatStatus.tools",
+  validation: "assistant.chatStatus.validation",
+} as const;
 const NOTEBOOKLM_PROVIDER_ID = "__notebooklm__";
 
 // Cost per 1K tokens (approximate for GPT-4)
@@ -391,6 +442,13 @@ export const QUICK_TEMPLATES: QuickTemplate[] = [
     label: "Formulas & Equations",
     description: "Key formulas with explanations",
     prompt: "Extract important formulas, equations, or mathematical expressions. Create cards that show the formula and test understanding of when and how to apply it.",
+  },
+  {
+    id: "language-bilingual",
+    icon: <BookOpen className="w-4 h-4 text-emerald-500" />,
+    label: "Language Sentence & Vocab",
+    description: "Bilingual sentence mining cards with translation, reading, and usage",
+    prompt: "Create bilingual vocabulary and sentence-mining flashcards from this content. Include target-language context on the front, clear base-language translation and reading/part-of-speech notes on the back, and use cloze deletions for key words in context.",
   },
 ];
 
@@ -1017,6 +1075,7 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [isSending, setIsSending] = useState(false);
+  const [pendingReply, setPendingReply] = useState<{ text: string; stage: "preparing" | "sources" | "model" | "tools" | "validation" }>();
   const [draftCards, setDraftCards] = useState<DraftCard[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>("chat");
@@ -1064,6 +1123,18 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
   const draftCardsContainerRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef(true);
   const saveInFlightRef = useRef(false);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const chatAttemptRef = useRef(0);
+  const activePromptRef = useRef("");
+
+  useEffect(() => () => chatAbortRef.current?.abort(), []);
+  useEffect(() => {
+    chatAttemptRef.current += 1;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setPendingReply(undefined);
+    setIsSending(false);
+  }, [activeSessionId, isOpen]);
 
   const preferredOnDeviceProviderId = useSettingsStore(
     (state) => state.settings.ai.preferredOnDeviceProviderId
@@ -1183,7 +1254,22 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
       return;
     }
     setMessages(Array.isArray(session.messages) ? session.messages : []);
-    setDraftCards(Array.isArray(session.draftCards) ? session.draftCards : []);
+    const resumedDrafts = Array.isArray(session.draftCards)
+      ? session.draftCards.map((card) => {
+          if (
+            card.languageProvenance?.sourceFingerprint &&
+            seed?.languageProvenance?.sourceFingerprint &&
+            card.languageProvenance.sourceFingerprint !== seed.languageProvenance.sourceFingerprint
+          ) {
+            return { ...card, languageProvenance: { ...card.languageProvenance, stale: true } };
+          }
+          return card;
+        })
+      : [];
+    setDraftCards(resumedDrafts);
+    if (resumedDrafts.some((card) => card.languageProvenance?.stale)) {
+      setLanguageSourceConfirmed(false);
+    }
     setSessionTargetOverride(session.flashcardTargetOverride);
     if (session.selectedProviderId) setSelectedProviderId(session.selectedProviderId);
     if (typeof session.selectedNotebookId === "string") setSelectedNotebookId(session.selectedNotebookId);
@@ -1268,6 +1354,11 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         flashcardTargetOverride: sessionTargetOverride,
       });
     }
+    chatAttemptRef.current += 1;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setPendingReply(undefined);
+    setIsSending(false);
     persistActiveSessionId(targetId);
     setActiveSessionId(targetId);
     const target = getSession(targetId);
@@ -1281,6 +1372,11 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
    * chooses "Keep drafts" in the discard confirmation).
    */
   const startFreshSession = useCallback((opts: { carryDrafts?: boolean } = {}) => {
+    chatAttemptRef.current += 1;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setPendingReply(undefined);
+    setIsSending(false);
     const carriedDrafts = opts.carryDrafts ? draftCards : [];
     const fresh = createStudioSession({
       draftCards: carriedDrafts,
@@ -1415,7 +1511,7 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
       }
     });
-  }, [messages, isOpen]);
+  }, [messages, isOpen, pendingReply?.text]);
 
   const handleMessagesScroll = useCallback(() => {
     const el = messagesContainerRef.current;
@@ -1468,7 +1564,8 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         handleNewSession();
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.key === "s") {
+      const saveCombo = getShortcutCombo("edit.save");
+      if (saveCombo && eventMatchesCombo(e, saveCombo)) {
         e.preventDefault();
         const selected = draftCards.filter((c) => c.selected);
         if (selected.length > 0 && !isSaving) {
@@ -1476,7 +1573,7 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         }
       }
 
-      if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         const activeElement = document.activeElement;
         if (activeElement?.tagName !== "INPUT" && activeElement?.tagName !== "TEXTAREA") {
           setShowShortcuts(true);
@@ -1739,6 +1836,13 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
     if (!isOpen) return;
     const previous = previousDocumentIdRef.current;
     previousDocumentIdRef.current = selectedDocumentId;
+    if (previous !== null && previous !== selectedDocumentId) {
+      chatAttemptRef.current += 1;
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      setPendingReply(undefined);
+      setIsSending(false);
+    }
     if (previous && previous !== selectedDocumentId) {
       if (seededDocumentIdRef.current === selectedDocumentId) {
         seededDocumentIdRef.current = null;
@@ -1932,7 +2036,9 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
     // draft rather than the old pile). A bare document/excerpt seed without a
     // draft, applied to an empty session, just updates that session in place.
     const activeSessionHasContent = messages.length > 0 || draftCards.length > 0;
-    const seedCreatesDraft = Boolean(seed.resetDraftCards || seed.draftCardType || seed.extractId);
+    const seedCreatesDraft = Boolean(
+      seed.resetDraftCards || seed.draftCardType || seed.extractId || seed.languageProvenance?.itemType
+    );
     if (activeSessionHasContent && seedCreatesDraft) {
       startFreshSession({ carryDrafts: false });
     }
@@ -1950,20 +2056,38 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
       });
     }
 
-    if (seed.resetDraftCards || seed.draftCardType) {
-      const nextCard = createBlankDraftCard(seed.draftCardType || "qa");
-      if ((seed.draftCardType || "qa") === "cloze" && seed.excerpt?.trim()) {
+    if (seed.resetDraftCards || seed.draftCardType || seed.languageProvenance?.itemType) {
+      const resolvedDraftType: DraftCardType =
+        seed.draftCardType || (seed.languageProvenance?.itemType === "cloze" ? "cloze" : "qa");
+      const nextCard = createBlankDraftCard(resolvedDraftType);
+      if (resolvedDraftType === "cloze" && seed.excerpt?.trim()) {
         nextCard.text = seed.excerpt.trim();
       }
+      const langProv = seed.languageProvenance;
+      const formattedLanguageAnswer = langProv ? formatLanguageSeedAnswer(langProv) : "";
       if (seed.initialQuestion) {
         nextCard.question = seed.initialQuestion;
+      } else if (resolvedDraftType === "qa" && langProv?.translatedSentence?.trim() && seed.excerpt?.trim()) {
+        nextCard.question = seed.excerpt.trim();
       }
       if (seed.initialAnswer) {
         nextCard.answer = seed.initialAnswer;
-      } else if ((seed.draftCardType || "qa") === "qa" && seed.excerpt?.trim() && !nextCard.answer) {
-        nextCard.answer = seed.excerpt.trim();
+      } else if (resolvedDraftType === "qa" && langProv?.translatedSentence?.trim() && formattedLanguageAnswer) {
+        nextCard.answer = formattedLanguageAnswer;
+      } else if (resolvedDraftType === "qa" && seed.excerpt?.trim() && !nextCard.answer) {
+        nextCard.answer = formattedLanguageAnswer
+          ? `${seed.excerpt.trim()}\n${formattedLanguageAnswer}`
+          : seed.excerpt.trim();
       }
       nextCard.extractId = seed.linkedExtractId;
+      if (langProv) {
+        nextCard.languageProvenance = {
+          profileId: langProv.profileId,
+          languageTag: langProv.languageTag,
+          sourceId: seed.documentId ?? undefined,
+          sourceFingerprint: langProv.sourceFingerprint,
+        };
+      }
       if (seed.draftCardType === "image-occlusion" && seed.imageAssetId) {
         nextCard.imageOcclusionAssetId = seed.imageAssetId;
         setSelectedImageAssetIds([seed.imageAssetId]);
@@ -2045,14 +2169,23 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
     setInput("");
     setIsSending(true);
     setViewMode("chat");
+    const attemptId = ++chatAttemptRef.current;
+    const controller = new AbortController();
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = controller;
+    activePromptRef.current = promptText.trim();
+    setPendingReply({ text: "", stage: "sources" });
+    const isCurrentAttempt = () => chatAttemptRef.current === attemptId && !controller.signal.aborted;
 
     try {
       const capturedSource = await resolveAssistantSource({ documentId: selectedDocument?.id ?? seed?.documentId ?? undefined,
         extractId: seededExtractIdRef.current ?? seed?.linkedExtractId });
+      if (!isCurrentAttempt()) return;
       const gate = await enforceAssistantPrivacyAndConsent({ documents: capturedSource ? [await getDocument(capturedSource.documentId)] : [],
         providerId: isNotebookProviderSelected ? "notebooklm" : isOnDeviceProviderSelected ? selectedProviderId ?? "ondevice" : currentProvider!.provider,
         baseUrl: currentProvider?.baseUrl, strictLocalOnly: useSettingsStore.getState().settings.ai.strictLocalOnly,
         attachingSourceContent: Boolean(capturedSource) });
+      if (!isCurrentAttempt()) return;
       if (!gate.allowed) throw new Error(gate.message || "This source is unavailable for the selected provider.");
       const generationPolicy = resolveRequestPolicy({ provider: currentProvider?.provider, providerContextTokens: isOnDeviceProviderSelected ? 3072 : currentProvider?.contextWindowTokens ?? maxTokens + (currentProvider?.maxTokens ?? 2048), providerMaxOutput: isOnDeviceProviderSelected ? 512 : currentProvider?.maxTokens });
       const bodyTokens = scopedBodyTokenBudget({ promptBudgetTokens: Math.min(maxTokens, generationPolicy.promptBudgetTokens), instructions: buildSystemPrompt(extractExplicitCardCount(promptText) ?? effectiveFlashcardTarget.count, isTwentyRulesCommand(promptText)), userPrompt: promptText,
@@ -2113,15 +2246,27 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         const explicit = extractExplicitCardCount(promptText);
         const target = explicit ?? resolveFlashcardTarget(aiControls, sourceText).count;
 
-        const generated = await withOnDeviceRun("Flashcard generation", ({ signal, onProgress }) =>
-          generateFlashcardsWithRouter(sourceText, {
-            count: target,
-            tags: [ON_DEVICE_TAG],
-            signal,
-            onProgress,
-            providerId: selectedProviderId ?? undefined,
-          }),
-        );
+        setPendingReply((current) => current ? { ...current, stage: "model" } : current);
+        const generated = await withOnDeviceRun("Flashcard generation", async ({ signal, onProgress }) => {
+          const linkedController = new AbortController();
+          const abortLinked = () => linkedController.abort();
+          signal.addEventListener("abort", abortLinked, { once: true });
+          controller.signal.addEventListener("abort", abortLinked, { once: true });
+          if (signal.aborted || controller.signal.aborted) linkedController.abort();
+          try {
+            return await generateFlashcardsWithRouter(sourceText, {
+              count: target,
+              tags: [ON_DEVICE_TAG],
+              signal: linkedController.signal,
+              onProgress,
+              providerId: selectedProviderId ?? undefined,
+            });
+          } finally {
+            signal.removeEventListener("abort", abortLinked);
+            controller.signal.removeEventListener("abort", abortLinked);
+          }
+        });
+        if (!isCurrentAttempt()) return;
 
         const assistantId = `assistant-${Date.now()}`;
         const cards: DraftCard[] = generated.map((card, index) => ({
@@ -2175,6 +2320,8 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
       }
 
       if (isNotebookProviderSelected) {
+        if (!isCurrentAttempt()) return;
+        setPendingReply((current) => current ? { ...current, stage: "model" } : current);
         const notebookTitle = notebooks.find((n) => n.id === selectedNotebookId)?.title || "NotebookLM";
         const contextBlocks: string[] = [promptText.trim()];
         if (selectedDocument?.title) {
@@ -2192,11 +2339,13 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
           artifactType: "flashcards",
           instructions: contextBlocks.join("\n\n"),
         });
+        if (!isCurrentAttempt()) return;
         if (job.status === "failed" || job.status === "expired-auth") {
           throw new Error(job.error || `NotebookLM job failed with status ${job.status}`);
         }
 
         const previewItems = await notebooklmPreviewFlashcards(job.id);
+        if (!isCurrentAttempt()) return;
         const generated = previewItems.map((item, index) => ({
           id: `notebooklm-${job.id}-${index}-${Date.now()}`,
           type: "qa" as const,
@@ -2323,7 +2472,11 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
       // A bare excerpt (e.g. selected EPUB text via right-click → Create Flashcard)
       // is enough to use document context even if the full document isn't loaded.
       const hasDocumentContent = !!(effectiveContextContent?.trim());
-      const response = await chatWithContext(
+      if (!isCurrentAttempt()) return;
+      const previewFilter = new AssistantAnswerStreamFilter(["create_qa_card", "create_cloze_card", "batch_create_cards"]);
+      let responseContent = "";
+      setPendingReply((current) => current ? { ...current, stage: "model" } : current);
+      await streamChatWithContext(
         currentProvider.provider,
         currentProvider.model,
         llmMessages,
@@ -2336,6 +2489,14 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
           configuredContextTokens: currentProvider.contextWindowTokens ?? maxTokens,
           maxOutputTokens: currentProvider.maxTokens,
         },
+        {
+          signal: controller.signal,
+          onChunk: (chunk) => {
+            responseContent += chunk;
+            const preview = previewFilter.push(chunk);
+            if (isCurrentAttempt()) setPendingReply((current) => current ? { ...current, text: preview } : current);
+          },
+        },
         currentProvider.apiKey,
         currentProvider.baseUrl?.trim() || undefined,
         currentProvider.temperature,
@@ -2344,17 +2505,20 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         sectionSourceContext ? false : aiControls.contextFromRelatedCards,
         aiControls.documentSnippetLength
       );
+      if (!isCurrentAttempt()) return;
 
       const assistantId = `assistant-${Date.now()}`;
-      const parsedResponse = parseAssistantThinking(response.content);
+      const parsedResponse = parseAssistantThinking(responseContent);
+      setPendingReply((current) => current ? { ...current, stage: "validation" } : current);
       const { cards, cleaned } = parseCardsFromResponse(parsedResponse.answer, assistantId);
+      const safeVisibleAnswer = previewFilter.finish(cleaned || parsedResponse.answer);
 
       const assistantMessage: ChatMessage = {
         id: assistantId,
         role: "assistant",
         content: sectionTruncatedNote
-          ? `${sectionTruncatedNote}\n\n${cleaned || parsedResponse.answer}`
-          : cleaned || parsedResponse.answer,
+          ? `${sectionTruncatedNote}\n\n${safeVisibleAnswer}`
+          : safeVisibleAnswer,
         thinking: parsedResponse.thinking || undefined,
         timestamp: Date.now(),
         cardsGenerated: cards.length,
@@ -2382,6 +2546,7 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         localStorage.setItem(HISTORY_KEY, JSON.stringify([historyItem, ...generationHistory.slice(0, 19)]));
       }
     } catch (error) {
+      if (controller.signal.aborted || chatAttemptRef.current !== attemptId) return;
       toast.error(t("flashcardStudio.generationFailed"), error instanceof Error ? error.message : t("flashcardStudio.failedReachLlm"));
       setMessages((prev) => [
         ...prev,
@@ -2393,14 +2558,27 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         },
       ]);
     } finally {
-      setIsSending(false);
+      if (chatAttemptRef.current === attemptId) {
+        chatAbortRef.current = null;
+        setPendingReply(undefined);
+        setIsSending(false);
+      }
     }
+  };
+
+  const stopAssistantTurn = () => {
+    chatAttemptRef.current += 1;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setPendingReply(undefined);
+    setIsSending(false);
+    if (activePromptRef.current) setInput(activePromptRef.current);
   };
 
   const handleSaveSelected = async () => {
     const selected = draftCards.filter((c) => c.selected);
     if (selected.length === 0 || isSaving || saveInFlightRef.current) return;
-    if (seed?.languageProvenance && !languageSourceConfirmed) {
+    if ((seed?.languageProvenance && !languageSourceConfirmed) || selected.some((c) => c.languageProvenance?.stale && !languageSourceConfirmed)) {
       toast.info("Confirm the language source before saving", "The source fingerprint and origin will be stored with these cards.");
       return;
     }
@@ -2422,6 +2600,11 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
 
     try {
       const pendingSources = new Map<string, ReturnType<typeof resolveAssistantSource>>();
+      const langProvenance = seed?.languageProvenance;
+      const existingLanguageItemsPromise = langProvenance?.profileId
+        ? getAllLearningItems().catch(() => [])
+        : null;
+      const seenLanguageDraftKeys = new Set<string>();
       const results = await Promise.all(
         toCreate.map(async (card) => {
           try {
@@ -2472,10 +2655,43 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
                   : undefined,
             };
 
-            if (seed?.languageProvenance) {
+            const langProfileId = langProvenance?.profileId;
+            const langItemType: LanguageDraftItemType =
+              langProvenance?.itemType ?? (card.type === "cloze" ? "cloze" : "qa");
+            const keyQuestion =
+              card.type === "cloze" ? (card.text || "").trim() : (card.question || "").trim();
+            const computedDraftKey = langProvenance?.draftKey
+              ?? (langProfileId
+                ? languageDraftKey(
+                    {
+                      profileId: langProfileId,
+                      lexicalEntryId: langProvenance.lexicalEntryId,
+                      phraseId: langProvenance.phraseId,
+                      sentenceId: langProvenance.sentenceId,
+                    },
+                    langItemType,
+                    keyQuestion
+                  )
+                : undefined);
+
+            if (langProvenance) {
+              baseInput.allow_duplicate = false;
               baseInput.interaction_metadata = {
                 ...(baseInput.interaction_metadata ?? {}),
-                languageProvenance: seed.languageProvenance,
+                ...(computedDraftKey ? { languageDraftKey: computedDraftKey } : {}),
+                ...(langProvenance.profileId ? { languageProfileId: langProvenance.profileId } : {}),
+                ...(langProvenance.lexicalEntryId ? { lexicalEntryId: langProvenance.lexicalEntryId } : {}),
+                ...(langProvenance.phraseId ? { phraseId: langProvenance.phraseId } : {}),
+                ...(langProvenance.sentenceId ? { sentenceId: langProvenance.sentenceId } : {}),
+                ...(langProvenance.sourceAnchor !== undefined ? { sourceAnchor: langProvenance.sourceAnchor } : {}),
+                ...(langProvenance.origin ? { origin: langProvenance.origin } : {}),
+                ...(langProvenance.providerId ? { providerId: langProvenance.providerId } : {}),
+                ...(langProvenance.providerVersion ? { providerVersion: langProvenance.providerVersion } : {}),
+                ...(langProvenance.mediaRange ? { mediaRange: langProvenance.mediaRange } : {}),
+                languageProvenance: {
+                  ...langProvenance,
+                  ...(computedDraftKey ? { draftKey: computedDraftKey } : {}),
+                },
               };
             }
 
@@ -2520,6 +2736,25 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
               throw new Error("Image occlusion cards require an image and at least one hidden region.");
             }
 
+            if (computedDraftKey && langProfileId) {
+              const batchScopeKey = `${langProfileId}\u001f${computedDraftKey}`;
+              if (seenLanguageDraftKeys.has(batchScopeKey)) {
+                throw new Error("A duplicate card for this language entry and prompt is already in this batch.");
+              }
+              seenLanguageDraftKeys.add(batchScopeKey);
+
+              const existingItems = existingLanguageItemsPromise ? await existingLanguageItemsPromise : [];
+              const duplicateLanguageCard = existingItems.find((row) => {
+                const meta = row.interaction_metadata;
+                if (!meta || meta.languageDraftKey !== computedDraftKey) return false;
+                const rowProfileId = meta.languageProfileId ?? meta.languageProvenance?.profileId;
+                return rowProfileId === langProfileId;
+              });
+              if (duplicateLanguageCard) {
+                throw new Error("A card for this language entry and prompt already exists in this profile.");
+              }
+            }
+
             const receipts = await getLearningItemsByAcceptanceKey(baseInput.acceptance_id!);
             const existing = receipts.find((row) => row.proposal_id === card.id);
             if (existing && (existing.question !== baseInput.question || (existing.answer || "") !== (baseInput.answer || "") || (existing.cloze_text || "") !== (baseInput.cloze_text || ""))) {
@@ -2529,6 +2764,22 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
             // candidate and returns its receipt after an uncertain response.
             const persisted = await createLearningItem(baseInput);
             if (!persisted?.id) throw new Error("The save could not be confirmed. Retry this draft.");
+
+            const linkProfileId = langProvenance?.profileId ?? baseInput.interaction_metadata?.languageProfileId;
+            const linkEntryId = langProvenance?.lexicalEntryId ?? baseInput.interaction_metadata?.lexicalEntryId;
+            if (linkProfileId && linkEntryId) {
+              try {
+                await createLanguageMemorizationLink({
+                  profileId: linkProfileId,
+                  entryId: linkEntryId,
+                  learningItemId: persisted.id,
+                  relation: "explicit",
+                });
+              } catch (linkError) {
+                console.warn("Failed to create language memorization link", linkError);
+              }
+            }
+
             return { id: card.id, success: true, error: undefined };
           } catch (error) {
             console.error("Failed to create card", error);
@@ -2904,7 +3155,7 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
 
   if (!isOpen) return null;
 
-  return (
+  const modalContent = (
     <div
       className="fixed inset-0 z-[9990] flex items-stretch justify-center bg-black/60 backdrop-blur-sm p-0 sm:items-center sm:p-4 animate-in fade-in duration-200"
       {...backdropDismiss}
@@ -2922,8 +3173,22 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
         onClick={(e) => e.stopPropagation()}
       >
         {seed?.languageProvenance && (
-          <div className="flex items-center gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-foreground" role="status">
-            <span className="min-w-0 flex-1">Language source attached. Confirm it is still current before saving.</span>
+          <div className="flex flex-wrap items-center gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-foreground" role="status">
+            <span className="min-w-0 flex-1">
+              Language source attached. Confirm it is still current before saving.
+              {(seed.languageProvenance.languageTag || seed.languageProvenance.reading || seed.languageProvenance.partOfSpeech || (seed.languageProvenance.mediaStartMs !== undefined && seed.languageProvenance.mediaEndMs !== undefined)) && (
+                <span className="ml-2 text-muted-foreground">
+                  {[
+                    seed.languageProvenance.languageTag ? `[${seed.languageProvenance.languageTag}]` : null,
+                    seed.languageProvenance.reading ? `Reading: ${seed.languageProvenance.reading}` : null,
+                    seed.languageProvenance.partOfSpeech ? `POS: ${seed.languageProvenance.partOfSpeech}` : null,
+                    seed.languageProvenance.mediaStartMs !== undefined && seed.languageProvenance.mediaEndMs !== undefined
+                      ? `Media: ${Math.round(seed.languageProvenance.mediaStartMs)}–${Math.round(seed.languageProvenance.mediaEndMs)}ms`
+                      : null,
+                  ].filter(Boolean).join(" · ")}
+                </span>
+              )}
+            </span>
             <button type="button" className="shrink-0 rounded border border-amber-500/50 px-2 py-1 font-medium hover:bg-amber-500/10" onClick={() => setLanguageSourceConfirmed(true)} aria-pressed={languageSourceConfirmed}>
               {languageSourceConfirmed ? "Source confirmed" : "Confirm source"}
             </button>
@@ -2993,7 +3258,7 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
                     : "text-muted-foreground"
                 )}
               >
-                <Brain className="h-3.5 w-3.5" />
+                <CardsThree className="h-3.5 w-3.5" />
                 {t("flashcardStudio.draftCards")}
                 {stats.total > 0 && (
                   <span
@@ -3380,9 +3645,17 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
                     ))
                   )}
                   {isSending && (
-                    <div className="flex items-center gap-2 px-1 text-sm text-muted-foreground" role="status">
-                      <CircleNotch className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                      <span>{t("assistant.thinkingInProgress")}</span>
+                    <div data-pending-reply className="flex max-w-[85%] flex-col gap-2 px-1">
+                      <div className="flex min-h-10 items-center gap-2 text-sm text-muted-foreground" role="status" aria-live="polite" aria-atomic="true">
+                        <CircleNotch className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                        <span>{t(CHAT_STATUS_KEYS[pendingReply?.stage ?? "preparing"])}</span>
+                        <button type="button" onClick={stopAssistantTurn} aria-label={t("common.stop")} className="ml-auto inline-flex min-h-10 items-center gap-1 rounded-lg px-3 text-foreground hover:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                          <Square className="h-3 w-3" weight="fill" aria-hidden="true" />{t("common.stop")}
+                        </button>
+                      </div>
+                      {pendingReply?.text && <div className="rounded-xl border border-border bg-muted px-3 py-2 text-foreground">
+                        <AssistantResponseContent content={pendingReply.text} className="prose prose-sm max-w-none" />
+                      </div>}
                     </div>
                   )}
                   <div ref={messagesEndRef} />
@@ -3427,12 +3700,13 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
                       className="w-full resize-none rounded-xl border border-border bg-background px-4 py-3 pr-12 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
                     />
                     <button
-                      onClick={() => handleSend()}
-                      disabled={isSending || !input.trim() || (isNotebookProviderSelected && !selectedNotebookId)}
+                      onClick={isSending ? stopAssistantTurn : () => handleSend()}
+                      disabled={isSending ? false : !input.trim() || (isNotebookProviderSelected && !selectedNotebookId)}
+                      aria-label={isSending ? t("common.stop") : t("common.sendMessage")}
                       className="absolute right-3 bottom-3 p-2 rounded-lg bg-primary text-primary-foreground disabled:opacity-40 disabled:cursor-not-allowed hover:opacity-90 transition-opacity"
                     >
                       {isSending ? (
-                        <CircleNotch className="h-4 w-4 animate-spin" />
+                        <Square className="h-4 w-4" weight="fill" />
                       ) : (
                         <PaperPlaneTilt className="h-4 w-4" />
                       )}
@@ -4125,6 +4399,10 @@ export function FlashcardStudioModal({ isOpen, onClose, seed }: FlashcardStudioM
       )}
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalContent, document.body)
+    : modalContent;
 }
 
 export default FlashcardStudioModal;

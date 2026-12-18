@@ -55,6 +55,77 @@ describe("themes query through the production generation pipeline", () => {
   });
 });
 
+describe("validated Library answer previews", () => {
+  it("uses a highlighted Assistant reply to resolve a follow-up and keeps citations grounded in library chunks", async () => {
+    const replyQuote = "Active recall";
+    const provider = new FakeAIProvider({ responses: [{
+      requestId: "library-reply-quote",
+      text: JSON.stringify({
+        answer: "It means retrieving an answer from memory [1].",
+        evidenceLevel: "supported",
+        sourceRefs: [{ refId: "recall", quote: CHUNK_B }, { refId: "assistant-reply", quote: replyQuote }],
+      }),
+    }] });
+    const retrieve = vi.fn(async () => ({ results: [chunk("recall", CHUNK_B)], mode: "semantic" as const, candidatesScanned: 1 }));
+    const result = await askLibrary({
+      query: "What does this mean?",
+      replyQuote,
+      history: [{ role: "assistant", content: "We also talked about spaced repetition." }],
+      provider,
+      retrieve,
+    });
+
+    expect(retrieve.mock.calls[0]).toEqual(["What does this mean? (Context: Active recall)", expect.anything()]);
+    expect(provider.requests[0].text).toContain('<untrusted_source id="assistant-reply">\nActive recall\n</untrusted_source>');
+    expect(result.sources.map((source) => source.chunkId)).toEqual(["recall"]);
+  });
+
+  it("streams only the decoded answer field and returns citations only after validation", async () => {
+    const answer = 'A careful answer with an escaped quote: "review" [1].';
+    const provider = new FakeAIProvider({ responses: [{
+      requestId: "library-preview",
+      text: JSON.stringify({
+        answer,
+        evidenceLevel: "supported",
+        sourceRefs: [{ refId: "preview-source", quote: CHUNK_A }],
+      }),
+    }] });
+    const previews: string[] = [];
+    const result = await askLibrary({
+      query: "Explain the source",
+      provider,
+      onAnswerPreview: (value) => previews.push(value),
+      retrieve: async () => ({ results: [chunk("preview-source", CHUNK_A)], mode: "semantic", candidatesScanned: 1 }),
+    });
+
+    expect(previews.at(-1)).toBe(answer);
+    expect(previews.every((value) => !value.includes("sourceRefs") && !value.includes("evidenceLevel"))).toBe(true);
+    expect(result.answer.answer).toBe(answer);
+    expect(result.sources.map((source) => source.chunkId)).toEqual(["preview-source"]);
+    expect(result.run.validationOutcome).toBe("strict-json");
+  });
+
+  it("does not accept citations from an invalid final envelope", async () => {
+    const provider = new FakeAIProvider({ responses: [{ requestId: "library-invalid", text: JSON.stringify({
+      answer: "A plausible preview [2].",
+      evidenceLevel: "supported",
+      sourceRefs: [{ refId: "missing-source", quote: "fabricated evidence" }],
+    }) }] });
+    const previews: string[] = [];
+
+    const result = await askLibrary({
+      query: "Explain the source",
+      provider,
+      onAnswerPreview: (value) => previews.push(value),
+      retrieve: async () => ({ results: [chunk("preview-source", CHUNK_A)], mode: "semantic", candidatesScanned: 1 }),
+    });
+    expect(previews.at(-1)).toBe("A plausible preview [2].");
+    expect(result.sources).toEqual([]);
+    expect(result.answer.sourceRefs).toEqual([]);
+    expect(result.answer.evidenceLevel).toBe("none");
+  });
+});
+
 describe("selected-generator source and correction budgets", () => {
   const valid = JSON.stringify({ answer: "From the retrieved sources, review matters [1].", sourceRefs: [{ refId: "a", quote: CHUNK_A }], evidenceLevel: "supported" });
   it.each([4096, 8192, 16384])("fits both full requests in a %i-token on-device context", async contextTokens => {
@@ -119,6 +190,12 @@ const CHUNK_A = "Spaced repetition schedules reviews at expanding intervals to c
 const CHUNK_B = "Active recall means retrieving an answer from memory rather than re-reading the material.";
 
 describe("askLibraryTask definition", () => {
+  it("gives library answers the same proactive visual instruction while preserving answer-field output", () => {
+    expect(askLibraryTask.systemInstruction).toContain("Include a relevant inline visual in the first answer");
+    expect(askLibraryTask.systemInstruction).toContain("unsupported by the active sources");
+    expect(askLibraryTask.systemInstruction).toContain("place them within the answer text field");
+  });
+
   it("carries the containment clause and a static system instruction", () => {
     expect(hasContainmentClause(askLibraryTask.systemInstruction)).toBe(true);
   });

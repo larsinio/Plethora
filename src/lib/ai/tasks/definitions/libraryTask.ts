@@ -1,6 +1,6 @@
 import { getDocument } from "../../../../api/documents";
 import { resolveRequestPolicy } from "../../../../api/llm/policy";
-import { rewriteFollowUpQueryWithHistory, summarizeEvictedTurns, type ConversationHistoryTurn } from "../../assistant/promptBuilder";
+import { formatAssistantReplyQuote, rewriteFollowUpQueryWithHistory, summarizeEvictedTurns, type ConversationHistoryTurn } from "../../assistant/promptBuilder";
 /**
  * `AskLibraryTask` — whole-library grounded Q&A (design D15 / ai-library-rag
  * spec, tasks 4.9/4.10).
@@ -42,6 +42,7 @@ import {
 } from "../../../../api/ai-learning";
 import { UNTRUSTED_CONTAINMENT_CLAUSE, wrapUntrustedBlock } from "../containment";
 import { runTask } from "../runTask";
+import { extractStreamingJsonStringField } from "../../tutor/context";
 import { registerTasks } from "../registry";
 import type { AITaskDefinition, AITaskResult } from "../types";
 import { DEFAULT_LIBRARY_RAG, type RagComposition } from "../../ragComposition";
@@ -70,6 +71,8 @@ export const ASK_LIBRARY_CONTEXT_TOKEN_BUDGET = 2_400;
 
 /** Reserved estimate for the static instruction + query + output tokens. */
 const RESERVE_TOKENS = 1_200;
+
+import { INLINE_VISUAL_INSTRUCTION } from "../../assistant/inlineVisuals";
 
 const ASK_LIBRARY_CORE_INSTRUCTION = [
   "You answer questions about the user's personal library using ONLY the numbered <untrusted_source> chunks provided.",
@@ -102,14 +105,15 @@ export interface AskLibraryInput {
    * map, so fabricated refs to it are dropped by validation).
    */
   contextPassage?: string;
+  replyQuote?: string;
 }
 
 export const askLibraryTask: AITaskDefinition<AskLibraryInput, LibraryAnswer> = {
   id: ASK_LIBRARY_TASK_ID,
   taskType: "prompt",
   modelClass: "full",
-  systemInstruction: `${UNTRUSTED_CONTAINMENT_CLAUSE}\n${ASK_LIBRARY_CORE_INSTRUCTION}`,
-  buildInput: ({ query, sources, contextPassage, history }) => ({
+  systemInstruction: `${UNTRUSTED_CONTAINMENT_CLAUSE}\n${ASK_LIBRARY_CORE_INSTRUCTION}\nWhen using visuals, place them within the answer text field. ${INLINE_VISUAL_INSTRUCTION}`,
+  buildInput: ({ query, sources, contextPassage, replyQuote, history }) => ({
     text: [
       "Answer the question at the end using only these numbered library chunks:",
       "",
@@ -129,6 +133,7 @@ export const askLibraryTask: AITaskDefinition<AskLibraryInput, LibraryAnswer> = 
       "",
       ...(history?.length ? ["Prior conversation for reference resolution only. Ground all factual claims in this turn sources:",
         `<untrusted_conversation_summary>\n${summarizeEvictedTurns(history).replace(/<\/untrusted_conversation_summary/gi, "&lt;/untrusted_conversation_summary")}\n</untrusted_conversation_summary>`] : []),
+      ...(replyQuote ? [formatAssistantReplyQuote(replyQuote), ""] : []),
       "Question:",
       query,
     ].join("\n"),
@@ -273,6 +278,7 @@ export interface AskLibraryOptions {
   config?: EmbeddingConfig;
   /** Extra untrusted context (e.g. the selection that prompted the ask). */
   contextPassage?: string;
+  replyQuote?: string;
   /**
    * Which evidence scope the zero-chunk honest answer speaks for. Defaults to
    * "library" for back-compat; Document scope must not claim the library lacks
@@ -280,6 +286,9 @@ export interface AskLibraryOptions {
    */
   evidenceScope?: "library" | "document" | "passage";
   signal?: AbortSignal;
+  /** Progress and answer-only preview callbacks; neither receives validated history data. */
+  onProgress?: (stage: "sources" | "model") => void;
+  onAnswerPreview?: (answer: string) => void;
   /** Explicit provider injection (tests / FakeAIProvider eval runs). */
   provider?: AIProvider;
   /** Pins the provider kind when the caller already resolved availability. */
@@ -347,7 +356,7 @@ async function prepareLibraryBudget(options: AskLibraryOptions, composition: Rag
     provider: "ondevice", providerContextTokens: capabilities?.contextTokens ?? 4096,
     providerMaxOutput: ASK_LIBRARY_MAX_OUTPUT_TOKENS,
   });
-  const inputBase = { query: options.query, sources: [], contextPassage: options.contextPassage, history: options.history };
+  const inputBase = { query: options.query, sources: [], contextPassage: options.contextPassage, replyQuote: options.replyQuote, history: options.history };
   const fixedTokens = estimateTokens(askLibraryTask.buildInput(inputBase).text) +
     estimateTokens(structuredSystemInstruction(askLibraryTask.systemInstruction, askLibraryTask.schema?.json)) +
     CORRECTION_OVERHEAD_TOKENS + 32;
@@ -361,6 +370,7 @@ async function prepareLibraryBudget(options: AskLibraryOptions, composition: Rag
 }
 
 export async function askLibrary(options: AskLibraryOptions): Promise<AskLibraryResult> {
+  options.onProgress?.("sources");
   const composition = options.composition ?? DEFAULT_LIBRARY_RAG;
   if (composition.namespace === RAG_NAMESPACE_HELP && !options.retriever && !options.retrieve) {
     throw new AIError(
@@ -370,7 +380,10 @@ export async function askLibrary(options: AskLibraryOptions): Promise<AskLibrary
     );
   }
 
-  const query = rewriteFollowUpQueryWithHistory(options.query, options.history);
+  const referenceTurns: readonly ConversationHistoryTurn[] | undefined = options.replyQuote
+    ? [{ role: "assistant", content: options.replyQuote }]
+    : options.history;
+  const query = rewriteFollowUpQueryWithHistory(options.query, referenceTurns);
   const retrieve = options.retrieve ?? retrieveFromLibrary;
   const retrieval = options.retriever
     ? {
@@ -509,14 +522,24 @@ export async function askLibrary(options: AskLibraryOptions): Promise<AskLibrary
     text: result.text,
   }));
 
+  options.onProgress?.("model");
+  let streamedEnvelope = "";
   let run: AITaskResult<LibraryAnswer>;
   try {
     if (!provider) throw new AIError("ModelUnavailable", "No AI provider is available for this question.", { code: "model_unavailable", taskId: ASK_LIBRARY_TASK_ID });
     run = await runTask(
       askLibraryTask,
-      { query: options.query, sources, contextPassage: options.contextPassage, history: options.history },
+      { query: options.query, sources, contextPassage: options.contextPassage, replyQuote: options.replyQuote, history: options.history },
       {
         signal: options.signal,
+        streaming: Boolean(options.onAnswerPreview),
+        onChunk: options.onAnswerPreview
+          ? (chunk) => {
+              streamedEnvelope += chunk;
+              const answer = extractStreamingJsonStringField(streamedEnvelope, "answer");
+              if (answer) options.onAnswerPreview?.(answer);
+            }
+          : undefined,
         provider: options.provider ? provider : undefined,
         resolvedProvider: provider,
         maxOutputTokens: policy.maxOutputTokens,

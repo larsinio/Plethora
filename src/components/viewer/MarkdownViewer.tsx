@@ -1,5 +1,8 @@
+import { useSessionCheckpoint } from "../../lib/learning-runtime/useSessionSurface";
 import { textAnnotationTargetsAtPoint, type ReaderContextMenuPayload } from "./annotationContextMenu";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
+import { createPortal } from "react-dom";
+import { clampMenuPosition } from "../../lib/contextMenus";
 import { Document } from "../../types";
 import { renderMarkdown } from "../../utils/markdown";
 import { useI18n } from "../../lib/i18n";
@@ -7,6 +10,7 @@ import { Sparkle } from "@phosphor-icons/react";
 import type { SelectionContext } from "../../types/selection";
 import { applyAnchoredTextHighlights, buildTextSelectionContext, type AnchoredTextHighlight } from "../../utils/textHighlights";
 import { useBreakoutOverlay } from "./BreakoutOverlayModal";
+import { attachEmbeddedImageViewer, type EmbeddedImageOpenDetails } from "./embeddedImageDom";
 
 interface MarkdownViewerProps {
   document: Document;
@@ -25,6 +29,8 @@ interface MarkdownViewerProps {
   onCreateFlashcard?: (excerpt: string) => void;
   /** Callback when user right-clicks on selected text */
   onContextMenu?: (event: ReaderContextMenuPayload) => void;
+  onContentRoot?: (root: HTMLDivElement | null) => void;
+  onImageOpen?: (image: EmbeddedImageOpenDetails) => void;
 }
 
 function escapeRegex(term: string): string {
@@ -50,14 +56,22 @@ export function MarkdownViewer({
   onSelectionChange,
   onCreateFlashcard,
   onContextMenu,
+  onContentRoot,
+  onImageOpen,
 }: MarkdownViewerProps) {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const attachContent = useCallback((root: HTMLDivElement | null) => {
+    contentRef.current = root;
+    onContentRoot?.(root);
+  }, [onContentRoot]);
   const { breakoutTrigger, breakoutModal } = useBreakoutOverlay(contentRef);
   const isRestoringRef = useRef(false);
   const hasRestoredRef = useRef(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; selectedText: string } | null>(null);
+  const onImageOpenRef = useRef(onImageOpen);
+  onImageOpenRef.current = onImageOpen;
 
   const html = useMemo(() => {
     if (!content) return "";
@@ -107,30 +121,20 @@ export function MarkdownViewer({
   // Track scroll position with debouncing
   const scrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const flushScroll = useCallback(() => {
+    const container = containerRef.current;
+    if (!container || isRestoringRef.current || !onScrollPositionChange) return;
+    const maxScroll = container.scrollHeight - container.clientHeight;
+    if (maxScroll > 0) onScrollPositionChange(Math.round(container.scrollTop / maxScroll * 10_000) / 100);
+  }, [onScrollPositionChange]);
+
   const handleScroll = useCallback(() => {
     if (isRestoringRef.current || !onScrollPositionChange) return;
+    if (scrollTimeoutRef.current) clearTimeout(scrollTimeoutRef.current);
+    scrollTimeoutRef.current = setTimeout(flushScroll, 150);
+  }, [flushScroll, onScrollPositionChange]);
 
-    // Clear previous timeout
-    if (scrollTimeoutRef.current) {
-      clearTimeout(scrollTimeoutRef.current);
-    }
-
-    scrollTimeoutRef.current = setTimeout(() => {
-      const container = containerRef.current;
-      if (!container) return;
-
-      const scrollHeight = container.scrollHeight;
-      const clientHeight = container.clientHeight;
-      const scrollTop = container.scrollTop;
-
-      if (scrollHeight <= clientHeight) return;
-
-      const maxScroll = scrollHeight - clientHeight;
-      const scrollPercent = maxScroll > 0 ? (scrollTop / maxScroll) * 100 : 0;
-
-      onScrollPositionChange(Math.round(scrollPercent * 100) / 100);
-    }, 150);
-  }, [onScrollPositionChange]);
+  useSessionCheckpoint(async () => flushScroll());
 
   useEffect(() => {
     return () => {
@@ -147,6 +151,17 @@ export function MarkdownViewer({
       signature: `${document.id}:${content ?? ""}`,
     });
   }, [content, document.id, highlights, html]);
+
+  const genericImageDescription = t("viewer.genericImageDescription");
+  useEffect(() => {
+    const root = contentRef.current;
+    if (!root || !onImageOpenRef.current) return;
+    return attachEmbeddedImageViewer({
+      root,
+      genericLabel: genericImageDescription,
+      open: (image) => onImageOpenRef.current?.(image),
+    });
+  }, [genericImageDescription, html]);
 
   // Store callback in a ref so the highlighting effect doesn't re-run when
   // the parent re-renders with a new inline function reference.
@@ -327,19 +342,27 @@ export function MarkdownViewer({
     >
       <h1 className="reading-title">{document.title}</h1>
       {content ? (
-        <div ref={contentRef} data-language-content-root="true" dangerouslySetInnerHTML={{ __html: html }} />
+        <div ref={attachContent} data-language-content-root="true" dangerouslySetInnerHTML={{ __html: html }} />
       ) : (
         <div className="text-muted-foreground italic">{t("viewer.noContentAvailable")}</div>
       )}
       {breakoutTrigger}
       {breakoutModal}
 
-      {contextMenu && onCreateFlashcard && (
+      {contextMenu && onCreateFlashcard && createPortal(
+        (() => {
+          const clampedPos = clampMenuPosition(
+            contextMenu.x,
+            contextMenu.y,
+            { w: 200, h: 60 },
+            { w: window.innerWidth, h: window.innerHeight },
+          );
+          return (
         <>
           <div className="fixed inset-0 z-[9999]" onClick={() => setContextMenu(null)} onContextMenu={(e) => { e.preventDefault(); setContextMenu(null); }} />
           <div
             className="fixed z-[10000] bg-card border border-border rounded-lg shadow-xl py-1 min-w-[180px]"
-            style={{ left: contextMenu.x, top: contextMenu.y }}
+            style={{ left: clampedPos.x, top: clampedPos.y }}
           >
             <button
               className="w-full text-left px-3 py-2 text-sm text-foreground hover:bg-muted transition-colors flex items-center gap-2"
@@ -354,6 +377,9 @@ export function MarkdownViewer({
             </button>
           </div>
         </>
+          );
+        })(),
+        globalThis.document.body,
       )}
     </div>
     </>

@@ -4,10 +4,7 @@
   "description": "Capability for the main window",
   "remote": {
     "urls": [
-      "http://localhost:9527/*",
-      "http://127.0.0.1:9527/*",
-      "http://localhost:15173/*",
-      "http://127.0.0.1:15173/*"
+      "http://(localhost|127\\.0\\.0\\.1):(9527|15173)/*"
     ]
   },
   "windows": [
@@ -34,6 +31,15 @@
     "shell:allow-open",
     "dialog:default",
     "fs:default",
+    {
+      "identifier": "fs:scope",
+      "deny": [
+        "$APPCONFIG/chatgpt-plan",
+        "$APPCONFIG/chatgpt-plan/**",
+        "$APPLOCALDATA/copilot-plan",
+        "$APPLOCALDATA/copilot-plan/**"
+      ]
+    },
     "fs:allow-write-text-file",
     "fs:allow-write-file",
     "dialog:allow-ask",
@@ -46,6 +52,8 @@
     "plethora-folder-import:default",
     "plethora-storekit:default",
     "plethora-playbilling:default",
+    "plethora-healthkit:default",
+    "plethora-healthconnect:default",
     "plethora-android-tts:default",
     "plethora-android-genai:default",
     "plethora-apple-intelligence:default",

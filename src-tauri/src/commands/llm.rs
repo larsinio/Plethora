@@ -32,7 +32,25 @@ static STREAM_REQUESTS: StreamRequestRegistry =
     StreamRequestRegistry::new(DEFAULT_MAX_STREAM_REQUESTS);
 
 #[inline]
-fn emit_stream_event(app: &AppHandle, event: &str, payload: impl Serialize + Clone) {
+fn stream_event_payload(payload: impl Serialize, request_id: Option<&str>) -> serde_json::Value {
+    let mut payload = serde_json::to_value(payload).unwrap_or(serde_json::Value::Null);
+    if let (Some(request_id), Some(object)) = (request_id, payload.as_object_mut()) {
+        object.insert(
+            "requestId".to_string(),
+            serde_json::Value::String(request_id.to_string()),
+        );
+    }
+    payload
+}
+
+#[inline]
+fn emit_stream_event(
+    app: &AppHandle,
+    event: &str,
+    payload: impl Serialize,
+    request_id: Option<&str>,
+) {
+    let payload = stream_event_payload(payload, request_id);
     if let Err(e) = app.emit(event, payload) {
         tracing::debug!(event, error = %e, "failed to emit LLM stream event");
     }
@@ -53,6 +71,7 @@ fn flush_stream_chunk(
     buf: &mut String,
     last_flush: &mut std::time::Instant,
     done: bool,
+    request_id: Option<&str>,
 ) {
     if !buf.is_empty() {
         emit_stream_event(
@@ -62,6 +81,7 @@ fn flush_stream_chunk(
                 "content": buf.as_str(),
                 "done": done,
             }),
+            request_id,
         );
         buf.clear();
     }
@@ -283,19 +303,46 @@ fn ellipsize_body(body: &str, max_chars: usize) -> String {
 
 #[derive(Debug, Deserialize)]
 struct OpenAIStreamChunk {
+    #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
     choices: Vec<OpenAIStreamChoice>,
+    #[serde(default)]
+    usage: Option<OpenAIUsage>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenAIStreamChoice {
+    #[serde(default)]
     delta: OpenAIStreamDelta,
+    #[serde(default)]
     finish_reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct OpenAIStreamDelta {
+    #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    function_call: Option<serde_json::Value>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    refusal: Option<String>,
+}
+
+/// Remove one complete SSE line, retaining an incomplete line across network
+/// reads so a provider record split at any byte boundary is not discarded.
+fn take_complete_sse_line(buffer: &mut Vec<u8>) -> Option<String> {
+    let newline = buffer.iter().position(|byte| *byte == b'\n')?;
+    let bytes = buffer.drain(..=newline).collect::<Vec<_>>();
+    let line = &bytes[..bytes.len().saturating_sub(1)];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    Some(String::from_utf8_lossy(line).into_owned())
 }
 
 #[derive(Debug, Serialize)]
@@ -415,8 +462,42 @@ fn policy_or_default(
 }
 
 fn ollama_messages_json(messages: Vec<LLMMessage>) -> Result<serde_json::Value, String> {
-    serde_json::to_value(map_openai_messages(messages)?)
-        .map_err(|e| format!("Failed to serialize Ollama messages: {e}"))
+    let messages = messages
+        .into_iter()
+        .map(|message| {
+            let mut images = Vec::new();
+            let content = match message.content {
+                LLMMessageContent::Text(text) => text,
+                LLMMessageContent::Parts(parts) => {
+                    let mut text_parts = Vec::new();
+                    for part in parts {
+                        match part {
+                            LLMMessageContentPart::Text { text } => text_parts.push(text),
+                            LLMMessageContentPart::ImageUrl { image_url } => {
+                                let (mime, data) = parse_data_url(&image_url).ok_or_else(|| {
+                                    "Ollama image inputs must be provided as data URLs".to_string()
+                                })?;
+                                if !matches!(
+                                    mime.as_str(),
+                                    "image/png" | "image/jpeg" | "image/webp"
+                                ) {
+                                    return Err("Ollama image format is unsupported".to_string());
+                                }
+                                images.push(data);
+                            }
+                        }
+                    }
+                    text_parts.join("\n")
+                }
+            };
+            let mut native = serde_json::json!({ "role": message.role, "content": content });
+            if !images.is_empty() {
+                native["images"] = serde_json::json!(images);
+            }
+            Ok(native)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(serde_json::Value::Array(messages))
 }
 
 fn resolve_policy_from_context(
@@ -489,6 +570,139 @@ fn normalize_finish_reason(reason: Option<String>) -> Option<String> {
     })
 }
 
+// Only the main app's consent coordinator issues tickets. Keep requests short-lived,
+// single-use and bound to the normalized route, including downstream model selection.
+#[derive(Debug, PartialEq)]
+struct DispatchRoute {
+    provider: String,
+    endpoint: String,
+    model: Option<String>,
+}
+
+type Tickets = std::collections::HashMap<String, (DispatchRoute, std::time::Instant)>;
+static DISPATCHES: std::sync::LazyLock<std::sync::Mutex<Tickets>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn dispatch_route(
+    provider: &str,
+    endpoint: &str,
+    model: Option<String>,
+) -> Result<Option<DispatchRoute>, String> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| "Invalid AI endpoint")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("AI endpoint must not contain credentials, a query or a fragment".into());
+    }
+    if matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        && matches!(url.scheme(), "https" | "http")
+    {
+        return Ok(None);
+    }
+    if url.scheme() != "https" {
+        return Err("Remote AI endpoints require HTTPS".into());
+    }
+    Ok(Some(DispatchRoute {
+        provider: provider.into(),
+        endpoint: url.into(),
+        model,
+    }))
+}
+
+#[tauri::command]
+pub fn llm_authorize_dispatch(
+    window: tauri::WebviewWindow,
+    provider: String,
+    base_url: Option<String>,
+    model: Option<String>,
+) -> Result<Option<String>, String> {
+    if window.label() != "main" {
+        return Err("Cloud permission requires the main window".into());
+    }
+    let endpoint = normalize_base_url(base_url, &provider);
+    let Some(route) = dispatch_route(&provider, &endpoint, model)? else {
+        return Ok(None);
+    };
+    let mut tickets = DISPATCHES.lock().map_err(|_| "AI dispatch unavailable")?;
+    let now = std::time::Instant::now();
+    tickets.retain(|_, (_, deadline)| *deadline > now);
+    if tickets.len() >= 128 {
+        return Err("Too many pending AI requests".into());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    tickets.insert(
+        id.clone(),
+        (route, now + std::time::Duration::from_secs(10)),
+    );
+    Ok(Some(id))
+}
+
+#[tauri::command]
+pub fn llm_revoke_dispatches() -> Result<(), String> {
+    DISPATCHES
+        .lock()
+        .map_err(|_| "AI dispatch unavailable")?
+        .clear();
+    Ok(())
+}
+
+fn consume_dispatch(
+    provider: &str,
+    endpoint: &str,
+    model: Option<String>,
+    dispatch_ticket: Option<String>,
+) -> Result<(), String> {
+    let Some(route) = dispatch_route(provider, endpoint, model)? else {
+        return Ok(());
+    };
+    let ticket = dispatch_ticket.ok_or("Missing cloud AI permission")?;
+    let mut tickets = DISPATCHES.lock().map_err(|_| "AI dispatch unavailable")?;
+    match tickets.remove(&ticket) {
+        Some((expected, deadline)) if route == expected && deadline > std::time::Instant::now() => {
+            Ok(())
+        }
+        _ => Err("Cloud AI permission is invalid or expired".into()),
+    }
+}
+
+fn llm_client() -> Result<Client, String> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Could not initialize model connection".into())
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn route_changes_replay_and_missing_permission_are_rejected() {
+        let url = "https://api.openai.com/v1";
+        let id = uuid::Uuid::new_v4().to_string();
+        for endpoint in ["https://other.invalid/v1", url] {
+            let route = dispatch_route("openai", url, None).unwrap().unwrap();
+            DISPATCHES.lock().unwrap().insert(
+                id.clone(),
+                (
+                    route,
+                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                ),
+            );
+            assert_eq!(
+                consume_dispatch("openai", endpoint, None, Some(id.clone())).is_ok(),
+                endpoint == url
+            );
+            assert!(consume_dispatch("openai", url, None, Some(id.clone())).is_err());
+        }
+        assert!(consume_dispatch("openai", url, None, None).is_err());
+        assert!(consume_dispatch("ollama", "http://localhost:11434", None, None).is_ok());
+        assert!(consume_dispatch("ollama", "http://localhost@other.invalid", None, None).is_err());
+    }
+}
+
 // Non-streaming commands
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -503,6 +717,7 @@ pub async fn llm_chat(
     policy: Option<LlmRequestPolicy>,
     task_managed_recovery: Option<bool>,
     pin_endpoint: Option<bool>,
+    dispatch_ticket: Option<String>,
 ) -> Result<LLMResponse, String> {
     let client = if pin_endpoint == Some(true) {
         Client::builder()
@@ -511,12 +726,13 @@ pub async fn llm_chat(
             .build()
             .map_err(|_| "Could not initialize pinned model connection".to_string())?
     } else {
-        Client::new()
+        llm_client()?
     };
+    let base_url = normalize_base_url(base_url, &provider);
+    consume_dispatch(&provider, &base_url, model.clone(), dispatch_ticket)?;
     let model = normalize_model(model, &provider);
     let policy = policy_or_default(&provider, max_tokens, policy);
     let max_tokens = policy.max_output_tokens;
-    let base_url = normalize_base_url(base_url, &provider);
     let api_key = normalize_api_key(api_key);
     let requires_api_key = provider_requires_api_key(&provider, &base_url);
 
@@ -588,25 +804,20 @@ pub async fn llm_chat(
     }
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn llm_chat_with_context(
-    app: AppHandle,
+fn prepare_context_chat(
+    app: &AppHandle,
     provider: String,
-    model: Option<String>,
     messages: Vec<LLMMessage>,
-    context: LLMContextRequest,
-    api_key: Option<String>,
-    base_url: Option<String>,
+    context: &LLMContextRequest,
     max_tokens: Option<usize>,
-) -> Result<LLMResponse, String> {
+) -> Result<(Vec<LLMMessage>, LlmRequestPolicy, usize), String> {
     let latest_user_message = messages
         .iter()
         .rev()
         .find(|message| message.role == "user")
         .and_then(|message| extract_text_from_message_content(&message.content));
 
-    let policy = resolve_policy_from_context(&provider, &context, max_tokens);
+    let policy = resolve_policy_from_context(&provider, context, max_tokens);
     let memory_content = if context.memory_enabled.unwrap_or(false) {
         read_memory_file(&app)
     } else {
@@ -662,6 +873,24 @@ pub async fn llm_chat_with_context(
     initial_messages.extend(trailing.iter().filter(|m| m.role != "system").cloned());
 
     let estimated_prompt = assembled.estimated_prompt_tokens;
+    Ok((initial_messages, policy, estimated_prompt))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn llm_chat_with_context(
+    app: AppHandle,
+    provider: String,
+    model: Option<String>,
+    messages: Vec<LLMMessage>,
+    context: LLMContextRequest,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    max_tokens: Option<usize>,
+    dispatch_ticket: Option<String>,
+) -> Result<LLMResponse, String> {
+    let (initial_messages, policy, estimated_prompt) =
+        prepare_context_chat(&app, provider.clone(), messages, &context, max_tokens)?;
     let send = || {
         llm_chat(
             provider.clone(),
@@ -674,6 +903,7 @@ pub async fn llm_chat_with_context(
             Some(policy),
             None,
             None,
+            dispatch_ticket.clone(),
         )
     };
 
@@ -696,6 +926,41 @@ pub async fn llm_chat_with_context(
     }
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn llm_stream_chat_with_context(
+    app: AppHandle,
+    provider: String,
+    model: Option<String>,
+    messages: Vec<LLMMessage>,
+    context: LLMContextRequest,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    request_id: Option<String>,
+    max_tokens: Option<usize>,
+    pin_endpoint: Option<bool>,
+    dispatch_ticket: Option<String>,
+) -> Result<(), String> {
+    let (messages, policy, _) =
+        prepare_context_chat(&app, provider.clone(), messages, &context, max_tokens)?;
+    llm_stream_chat(
+        app,
+        provider,
+        model,
+        messages,
+        0.7,
+        policy.max_output_tokens,
+        api_key,
+        base_url,
+        request_id,
+        Some(policy),
+        pin_endpoint,
+        None,
+        dispatch_ticket,
+    )
+    .await
+}
+
 // Streaming command - emits events to frontend
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -710,12 +975,27 @@ pub async fn llm_stream_chat(
     base_url: Option<String>,
     request_id: Option<String>,
     policy: Option<LlmRequestPolicy>,
+    pin_endpoint: Option<bool>,
+    ollama_figure_json: Option<bool>,
+    dispatch_ticket: Option<String>,
 ) -> Result<(), String> {
-    let client = Client::new();
+    // Every frontend caller supplies an id so events can be correlated even
+    // when several windows or chat surfaces stream at the same time.
+    let request_id = request_id.filter(|id| !id.trim().is_empty());
+    let client = if pin_endpoint == Some(true) {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|_| "Could not initialize pinned model connection".to_string())?
+    } else {
+        llm_client()?
+    };
+    let base_url = normalize_base_url(base_url, &provider);
+    consume_dispatch(&provider, &base_url, model.clone(), dispatch_ticket)?;
     let model = normalize_model(model, &provider);
     let policy = policy_or_default(&provider, max_tokens, policy);
     let max_tokens = policy.max_output_tokens;
-    let base_url = normalize_base_url(base_url, &provider);
     let api_key = normalize_api_key(api_key);
     let requires_api_key = provider_requires_api_key(&provider, &base_url);
 
@@ -727,6 +1007,7 @@ pub async fn llm_stream_chat(
                 serde_json::json!({
                     "error": format!("Base URL not allowed: {}", e)
                 }),
+                request_id.as_deref(),
             );
             format!("Base URL not allowed: {}", e)
         })?;
@@ -739,6 +1020,7 @@ pub async fn llm_stream_chat(
             serde_json::json!({
                 "error": "API key is required"
             }),
+            request_id.as_deref(),
         );
         return Err("API key is required".to_string());
     }
@@ -746,7 +1028,6 @@ pub async fn llm_stream_chat(
     // Cancellation support (design D7): register the stream so
     // `llm_cancel_stream` can abort it. Blank ids stream without
     // cancellation, matching callers that never pass a request id.
-    let request_id = request_id.filter(|id| !id.trim().is_empty());
     let cancel_token = request_id
         .as_deref()
         .and_then(|id| STREAM_REQUESTS.register(id));
@@ -756,6 +1037,7 @@ pub async fn llm_stream_chat(
             "openai" | "gemini" | "deepseek" => {
                 stream_openai(
                     &app,
+                    request_id.as_deref(),
                     &client,
                     &model,
                     messages,
@@ -769,6 +1051,7 @@ pub async fn llm_stream_chat(
             "anthropic" => {
                 stream_anthropic(
                     &app,
+                    request_id.as_deref(),
                     &client,
                     &model,
                     messages,
@@ -782,18 +1065,21 @@ pub async fn llm_stream_chat(
             "ollama" => {
                 stream_ollama(
                     &app,
+                    request_id.as_deref(),
                     &client,
                     &model,
                     messages,
                     temperature,
                     &policy,
                     &base_url,
+                    pin_endpoint == Some(true) && ollama_figure_json == Some(true),
                 )
                 .await
             }
             "openrouter" => {
                 stream_openai(
                     &app,
+                    request_id.as_deref(),
                     &client,
                     &model,
                     messages,
@@ -811,6 +1097,7 @@ pub async fn llm_stream_chat(
                     serde_json::json!({
                         "error": format!("Unknown provider: {}", provider)
                     }),
+                    request_id.as_deref(),
                 );
                 Err(format!("Unknown provider: {}", provider))
             }
@@ -835,8 +1122,8 @@ pub async fn llm_stream_chat(
                     serde_json::json!({
                         "error": "Stream cancelled",
                         "code": "cancelled",
-                        "requestId": id,
                     }),
+                    Some(id),
                 );
                 Ok(())
             }
@@ -868,6 +1155,7 @@ pub async fn llm_cancel_stream(request_id: String) -> Result<bool, String> {
 #[allow(clippy::too_many_arguments)]
 async fn stream_openai(
     app: &AppHandle,
+    request_id: Option<&str>,
     client: &Client,
     model: &str,
     messages: Vec<LLMMessage>,
@@ -896,6 +1184,7 @@ async fn stream_openai(
             serde_json::json!({
                 "error": format!("OpenAI API request failed: {}", e)
             }),
+            request_id,
         );
         format!("OpenAI API request failed: {}", e)
     })?;
@@ -909,79 +1198,134 @@ async fn stream_openai(
             serde_json::json!({
                 "error": format!("OpenAI API error ({}): {}", status, error_text)
             }),
+            request_id,
         );
         return Err(format!("OpenAI API error ({}): {}", status, error_text));
     }
 
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
-
-    // Coalesce token deltas before emitting to avoid one IPC event per token.
     let mut chunk_buf = String::new();
     let mut last_flush = std::time::Instant::now();
     let mut finish_reason: Option<String> = None;
+    let mut usage: Option<OpenAIUsage> = None;
+    let mut has_answer = false;
+    let mut has_tool = false;
+    let mut has_reasoning = false;
+    let mut has_refusal = false;
 
-    while let Some(item) = stream.next().await {
+    let mut consume_line = |line: &str| -> bool {
+        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+            return false;
+        };
+        if data == "[DONE]" {
+            return true;
+        }
+        let Ok(chunk_data) = serde_json::from_str::<OpenAIStreamChunk>(data) else {
+            return false;
+        };
+        if chunk_data.usage.is_some() {
+            usage = chunk_data.usage;
+        }
+        if let Some(choice) = chunk_data.choices.first() {
+            if let Some(reason) = &choice.finish_reason {
+                finish_reason = Some(reason.clone());
+            }
+            if let Some(content) = &choice.delta.content {
+                if !content.is_empty() {
+                    has_answer = true;
+                    chunk_buf.push_str(content);
+                }
+            }
+            has_tool |= choice
+                .delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+                || choice.delta.function_call.is_some();
+            has_reasoning |= choice
+                .delta
+                .reasoning_content
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+                || choice
+                    .delta
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty());
+            has_refusal |= choice
+                .delta
+                .refusal
+                .as_ref()
+                .is_some_and(|text| !text.is_empty());
+            if choice.finish_reason.is_some()
+                || last_flush.elapsed() >= STREAM_FLUSH_INTERVAL
+                || chunk_buf.chars().count() >= STREAM_FLUSH_SIZE
+            {
+                flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false, request_id);
+            }
+        }
+        false
+    };
+
+    'stream: while let Some(item) = stream.next().await {
         let chunk = item.map_err(|e| {
             emit_stream_event(
                 app,
                 LLM_STREAM_ERROR,
-                serde_json::json!({
-                    "error": format!("Stream error: {}", e)
-                }),
+                serde_json::json!({ "error": format!("Stream error: {}", e) }),
+                request_id,
             );
             format!("Stream error: {}", e)
         })?;
-
         buffer.extend_from_slice(&chunk);
-        let data = String::from_utf8_lossy(&buffer);
-
-        for line in data.lines() {
-            let line = line.trim();
-            if line.is_empty() || line == "data: [DONE]" {
-                continue;
-            }
-
-            if let Some(json_str) = line.strip_prefix("data: ") {
-                if let Ok(chunk_data) = serde_json::from_str::<OpenAIStreamChunk>(json_str) {
-                    if let Some(choice) = chunk_data.choices.first() {
-                        if let Some(reason) = &choice.finish_reason {
-                            finish_reason = Some(reason.clone());
-                        }
-                        if let Some(content) = &choice.delta.content {
-                            chunk_buf.push_str(content);
-
-                            let finished = choice.finish_reason.is_some();
-                            if finished
-                                || last_flush.elapsed() >= STREAM_FLUSH_INTERVAL
-                                || chunk_buf.chars().count() >= STREAM_FLUSH_SIZE
-                            {
-                                flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, finished);
-                            }
-
-                            if finished {
-                                emit_stream_event(
-                                    app,
-                                    LLM_STREAM_DONE,
-                                    serde_json::json!({ "finishReason": finish_reason }),
-                                );
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
+        while let Some(line) = take_complete_sse_line(&mut buffer) {
+            if consume_line(&line) {
+                break 'stream;
             }
         }
-
-        buffer.clear();
     }
+    if !buffer.is_empty() {
+        let final_line = String::from_utf8_lossy(&buffer).into_owned();
+        consume_line(&final_line);
+    }
+    drop(consume_line);
 
-    // Final flush for any remaining buffered text.
-    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false);
+    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false, request_id);
+    let response_kind = if has_refusal
+        || matches!(
+            finish_reason.as_deref(),
+            Some("refusal" | "content_filter" | "safety")
+        ) {
+        "refusal"
+    } else if has_answer {
+        "final-text"
+    } else if has_tool
+        || matches!(
+            finish_reason.as_deref(),
+            Some("tool_calls" | "function_call")
+        )
+    {
+        "tool-only"
+    } else if has_reasoning {
+        "reasoning-only"
+    } else {
+        "empty"
+    };
+    let usage = usage.map(|usage| {
+        serde_json::json!({
+            "promptTokens": usage.prompt_tokens(),
+            "completionTokens": usage.completion_tokens(),
+            "totalTokens": usage.total_tokens(),
+            "promptCacheHitTokens": usage.prompt_cache_hit_tokens,
+            "promptCacheMissTokens": usage.prompt_cache_miss_tokens,
+        })
+    });
     emit_stream_event(
         app,
         LLM_STREAM_DONE,
-        serde_json::json!({ "finishReason": finish_reason }),
+        serde_json::json!({ "finishReason": normalize_finish_reason(finish_reason), "responseKind": response_kind, "usage": usage }),
+        request_id,
     );
     Ok(())
 }
@@ -989,6 +1333,7 @@ async fn stream_openai(
 #[allow(clippy::too_many_arguments)]
 async fn stream_anthropic(
     app: &AppHandle,
+    request_id: Option<&str>,
     client: &Client,
     model: &str,
     messages: Vec<LLMMessage>,
@@ -1028,6 +1373,7 @@ async fn stream_anthropic(
                 serde_json::json!({
                     "error": format!("Anthropic API request failed: {}", e)
                 }),
+                request_id,
             );
             format!("Anthropic API request failed: {}", e)
         })?;
@@ -1041,117 +1387,126 @@ async fn stream_anthropic(
             serde_json::json!({
                 "error": format!("Anthropic API error ({}): {}", status, error_text)
             }),
+            request_id,
         );
         return Err(format!("Anthropic API error ({}): {}", status, error_text));
     }
 
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
-
-    // Coalesce token deltas before emitting to avoid one IPC event per token.
     let mut chunk_buf = String::new();
     let mut last_flush = std::time::Instant::now();
     let mut finish_reason: Option<String> = None;
+    let mut saw_answer = false;
+    let mut saw_error = false;
+    let mut consume_line = |line: &str| -> bool {
+        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+            return false;
+        };
+        let Ok(chunk_data) = serde_json::from_str::<AnthropicStreamChunk>(data) else {
+            return false;
+        };
+        match chunk_data.chunk_type.as_str() {
+            "content_block_delta" => {
+                if let Some(delta) = chunk_data.delta {
+                    if delta.delta_type == "text_delta" {
+                        if let Some(text) = delta.text.filter(|text| !text.is_empty()) {
+                            saw_answer = true;
+                            chunk_buf.push_str(&text);
+                            if last_flush.elapsed() >= STREAM_FLUSH_INTERVAL
+                                || chunk_buf.chars().count() >= STREAM_FLUSH_SIZE
+                            {
+                                flush_stream_chunk(
+                                    app,
+                                    &mut chunk_buf,
+                                    &mut last_flush,
+                                    false,
+                                    request_id,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = chunk_data.delta.and_then(|delta| delta.stop_reason) {
+                    finish_reason = Some(if reason == "max_tokens" {
+                        "length".to_string()
+                    } else {
+                        reason
+                    });
+                }
+            }
+            "message_stop" => return true,
+            "error" => {
+                flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false, request_id);
+                emit_stream_event(
+                    app,
+                    LLM_STREAM_ERROR,
+                    serde_json::json!({ "error": "Anthropic streaming error" }),
+                    request_id,
+                );
+                saw_error = true;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    };
 
-    while let Some(item) = stream.next().await {
+    'stream: while let Some(item) = stream.next().await {
         let chunk = item.map_err(|e| {
             emit_stream_event(
                 app,
                 LLM_STREAM_ERROR,
-                serde_json::json!({
-                    "error": format!("Stream error: {}", e)
-                }),
+                serde_json::json!({ "error": format!("Stream error: {}", e) }),
+                request_id,
             );
             format!("Stream error: {}", e)
         })?;
-
         buffer.extend_from_slice(&chunk);
-        let data = String::from_utf8_lossy(&buffer);
-
-        for line in data.lines() {
-            let line = line.trim();
-            if line.is_empty() || !line.starts_with("data: ") {
-                continue;
-            }
-
-            let json_str = &line[6..];
-            if let Ok(chunk_data) = serde_json::from_str::<AnthropicStreamChunk>(json_str) {
-                match chunk_data.chunk_type.as_str() {
-                    "content_block_delta" => {
-                        if let Some(delta) = chunk_data.delta {
-                            if let Some(text) = delta.text {
-                                chunk_buf.push_str(&text);
-
-                                if last_flush.elapsed() >= STREAM_FLUSH_INTERVAL
-                                    || chunk_buf.chars().count() >= STREAM_FLUSH_SIZE
-                                {
-                                    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false);
-                                }
-                            }
-                        }
-                    }
-                    "message_delta" => {
-                        if let Some(delta) = chunk_data.delta {
-                            if let Some(reason) = delta.stop_reason {
-                                finish_reason = Some(if reason == "max_tokens" {
-                                    "length".to_string()
-                                } else {
-                                    reason
-                                });
-                            }
-                        }
-                    }
-                    "message_stop" => {
-                        // Stream ended: flush any remaining buffered text.
-                        flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false);
-                        emit_stream_event(
-                            app,
-                            LLM_STREAM_DONE,
-                            serde_json::json!({ "finishReason": finish_reason }),
-                        );
-                        return Ok(());
-                    }
-                    "error" => {
-                        // Flush any buffered text before surfacing the error.
-                        flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false);
-                        emit_stream_event(
-                            app,
-                            LLM_STREAM_ERROR,
-                            serde_json::json!({
-                                "error": "Anthropic streaming error"
-                            }),
-                        );
-                        return Err("Anthropic streaming error".to_string());
-                    }
-                    _ => {}
-                }
+        while let Some(line) = take_complete_sse_line(&mut buffer) {
+            if consume_line(&line) {
+                break 'stream;
             }
         }
-
-        buffer.clear();
     }
-
-    // Final flush for any remaining buffered text.
-    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false);
+    if !buffer.is_empty() {
+        let final_line = String::from_utf8_lossy(&buffer).into_owned();
+        consume_line(&final_line);
+    }
+    drop(consume_line);
+    if saw_error {
+        return Err("Anthropic streaming error".to_string());
+    }
+    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false, request_id);
+    let response_kind = if saw_answer { "final-text" } else { "empty" };
     emit_stream_event(
         app,
         LLM_STREAM_DONE,
-        serde_json::json!({ "finishReason": finish_reason }),
+        serde_json::json!({ "finishReason": finish_reason, "responseKind": response_kind }),
+        request_id,
     );
     Ok(())
 }
 
 async fn stream_ollama(
     app: &AppHandle,
+    request_id: Option<&str>,
     client: &Client,
     model: &str,
     messages: Vec<LLMMessage>,
     temperature: f64,
     policy: &LlmRequestPolicy,
     base_url: &str,
+    figure_json: bool,
 ) -> Result<(), String> {
     let messages_json = ollama_messages_json(messages)?;
-    let request = build_ollama_chat_body(model, &messages_json, true, policy, temperature);
+    let mut request = build_ollama_chat_body(model, &messages_json, true, policy, temperature);
+    if figure_json {
+        request["think"] = serde_json::Value::Bool(false);
+        request["format"] = serde_json::Value::String("json".to_string());
+    }
     log_ollama_send("ollama", model, policy, 0);
 
     let emit_sanitized = |error: &str| {
@@ -1160,6 +1515,7 @@ async fn stream_ollama(
             app,
             LLM_STREAM_ERROR,
             serde_json::json!({ "error": sanitized }),
+            request_id,
         );
         sanitized
     };
@@ -1211,7 +1567,7 @@ async fn stream_ollama(
                     if last_flush.elapsed() >= STREAM_FLUSH_INTERVAL
                         || chunk_buf.chars().count() >= STREAM_FLUSH_SIZE
                     {
-                        flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false);
+                        flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false, request_id);
                     }
                 }
                 if chunk_data.done {
@@ -1219,11 +1575,12 @@ async fn stream_ollama(
                         .done_reason
                         .clone()
                         .unwrap_or_else(|| "stop".to_string());
-                    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, true);
+                    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, true, request_id);
                     emit_stream_event(
                         app,
                         LLM_STREAM_DONE,
                         serde_json::json!({ "finishReason": finish_reason }),
+                        request_id,
                     );
                     return Ok(());
                 }
@@ -1234,8 +1591,8 @@ async fn stream_ollama(
         }
     }
 
-    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false);
-    emit_stream_event(app, LLM_STREAM_DONE, serde_json::json!({}));
+    flush_stream_chunk(app, &mut chunk_buf, &mut last_flush, false, request_id);
+    emit_stream_event(app, LLM_STREAM_DONE, serde_json::json!({}), request_id);
     Ok(())
 }
 
@@ -1249,13 +1606,13 @@ pub async fn llm_get_models(
         "gemini" => {
             let api_key =
                 normalize_api_key(api_key).ok_or_else(|| "API key is required".to_string())?;
-            let client = Client::new();
+            let client = llm_client()?;
             let url = normalize_base_url(base_url, "gemini");
             fetch_openai_compatible_models(&client, &url, Some(&api_key)).await
         }
         "deepseek" => {
             let normalized_api_key = normalize_api_key(api_key);
-            let client = Client::new();
+            let client = llm_client()?;
             let url = normalize_base_url(base_url, "deepseek");
             let fallback_models = || {
                 Ok(vec![
@@ -1311,7 +1668,7 @@ pub async fn llm_get_models(
                     &normalize_base_url(base_url.clone(), "openai"),
                 )
             {
-                let client = Client::new();
+                let client = llm_client()?;
                 let url = normalize_base_url(base_url, "openai");
                 match fetch_openai_compatible_models(&client, &url, normalized_api_key.as_deref())
                     .await
@@ -1449,7 +1806,7 @@ pub async fn llm_get_models(
         "anthropic" => {
             let normalized_api_key = normalize_api_key(api_key);
             if let Some(api_key) = normalized_api_key.as_deref() {
-                let client = Client::new();
+                let client = llm_client()?;
                 let url = normalize_base_url(base_url, "anthropic");
                 match fetch_anthropic_models(&client, &url, api_key).await {
                     Ok(models) => Ok(models),
@@ -1552,14 +1909,14 @@ pub async fn llm_get_models(
             }
         }
         "ollama" => {
-            let client = Client::new();
+            let client = llm_client()?;
             let url = normalize_ollama_base_url(&normalize_base_url(base_url, "ollama"));
             fetch_ollama_models(&client, &url).await
         }
         "openrouter" => {
             let api_key = normalize_api_key(api_key);
             if let Some(key) = api_key {
-                let client = Client::new();
+                let client = llm_client()?;
                 let url = normalize_base_url(base_url, "openrouter");
                 return fetch_openrouter_models(&client, &url, &key).await;
             }
@@ -1727,7 +2084,7 @@ pub async fn llm_test_connection(
     api_key: String,
     base_url: Option<String>,
 ) -> Result<bool, String> {
-    let client = Client::new();
+    let client = llm_client()?;
     let base_url = normalize_base_url(base_url, &provider);
     let api_key = normalize_api_key(Some(api_key)).unwrap_or_default();
 
@@ -2896,6 +3253,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stream_event_payload_is_correlated_to_its_request() {
+        let payload = stream_event_payload(
+            serde_json::json!({ "content": "fragment" }),
+            Some("attempt-a"),
+        );
+        assert_eq!(payload["requestId"], "attempt-a");
+        assert_eq!(payload["content"], "fragment");
+
+        let legacy = stream_event_payload(serde_json::json!({ "done": true }), None);
+        assert!(legacy.get("requestId").is_none());
+    }
+
+    #[test]
+    fn sse_line_buffer_preserves_records_split_across_reads() {
+        let mut buffer = b"data: {\"choices\":[".to_vec();
+        assert_eq!(take_complete_sse_line(&mut buffer), None);
+        buffer.extend_from_slice(b"]}\r\n\r\n");
+        assert_eq!(
+            take_complete_sse_line(&mut buffer).as_deref(),
+            Some("data: {\"choices\":[]}")
+        );
+        assert_eq!(take_complete_sse_line(&mut buffer).as_deref(), Some(""));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
     fn finish_reason_normalization_maps_max_tokens_to_length() {
         assert_eq!(
             normalize_finish_reason(Some("max_tokens".into())),
@@ -3166,6 +3549,28 @@ mod tests {
         );
         assert_eq!(kind, OllamaErrorKind::ContextOverflow);
         assert_ne!(kind, OllamaErrorKind::TransientEof);
+    }
+
+    #[test]
+    fn ollama_native_chat_keeps_selected_image_and_text_separate() {
+        let result = ollama_messages_json(vec![LLMMessage {
+            role: "user".to_string(),
+            content: LLMMessageContent::Parts(vec![
+                LLMMessageContentPart::Text {
+                    text: "Explain this".to_string(),
+                },
+                LLMMessageContentPart::ImageUrl {
+                    image_url: "data:image/png;base64,YWJj".to_string(),
+                },
+            ]),
+        }])
+        .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                {"role": "user", "content": "Explain this", "images": ["YWJj"]}
+            ])
+        );
     }
 
     #[test]

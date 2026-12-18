@@ -40,8 +40,18 @@ async fn load_bootstrap_state(
     Ok(row.unwrap_or_else(|| ("idle".to_string(), None, None, 0, 0)))
 }
 
+async fn owner_reading_epoch(tx: &mut sqlx::Transaction<'_, Sqlite>) -> Result<i64> {
+    let epoch: Option<i64> = sqlx::query_scalar("SELECT MAX(epoch) FROM reading_owners")
+        .fetch_one(&mut **tx)
+        .await
+        .ok()
+        .flatten();
+    Ok(epoch.unwrap_or(1))
+}
+
 pub async fn bootstrap_upload_scan(pool: &Pool<Sqlite>) -> Result<BootstrapProgress> {
     let mut tx = pool.begin().await?;
+    let reading_epoch = owner_reading_epoch(&mut tx).await?;
     let (phase, cursor_entity, cursor_id, total_entities, mut completed) =
         load_bootstrap_state(&mut tx).await?;
 
@@ -59,7 +69,7 @@ pub async fn bootstrap_upload_scan(pool: &Pool<Sqlite>) -> Result<BootstrapProgr
     // Parent/reference entities must be published before their children.
     // This keeps the initial log replay valid even on databases that enforce
     // collection/document foreign keys.
-    let tables: [(&str, EntityType); 8] = [
+    let tables: [(&str, EntityType); 9] = [
         ("collections", EntityType::Collection),
         ("tags", EntityType::Tag),
         ("documents", EntityType::Document),
@@ -67,6 +77,7 @@ pub async fn bootstrap_upload_scan(pool: &Pool<Sqlite>) -> Result<BootstrapProgr
         ("extracts", EntityType::Extract),
         ("learning_items", EntityType::LearningItem),
         ("review_results", EntityType::ReviewResult),
+        ("learning_events", EntityType::LearningEvent),
         ("settings", EntityType::Setting),
     ];
 
@@ -77,7 +88,10 @@ pub async fn bootstrap_upload_scan(pool: &Pool<Sqlite>) -> Result<BootstrapProgr
         total_entities
     } else {
         let mut sum = 0i64;
-        for (table, _) in tables {
+        for (table, entity_type) in tables {
+            if entity_type == EntityType::Document && reading_epoch >= 2 {
+                continue;
+            }
             let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
                 .fetch_one(&mut *tx)
                 .await?;
@@ -87,6 +101,9 @@ pub async fn bootstrap_upload_scan(pool: &Pool<Sqlite>) -> Result<BootstrapProgr
     };
 
     'outer: for (table, entity_type) in tables {
+        if entity_type == EntityType::Document && reading_epoch >= 2 {
+            continue;
+        }
         if let Some(ref cursor) = next_entity {
             if cursor.as_str() != table {
                 continue;
@@ -402,6 +419,52 @@ async fn build_bootstrap_payload(
                 .map_err(|e| PlethoraError::Internal(format!("Bootstrap tag payload: {e}")))?,
             ))
         }
+        EntityType::LearningEvent => {
+            let row = sqlx::query(
+                "SELECT seq, id, idempotency_key, schema_version, event_type, actor, surface,
+                        session_id, goal_id, entity_kind, entity_id, document_id,
+                        is_local_only, is_ai_excluded, payload_json, occurred_at, created_at,
+                        retracted_by_event_id
+                 FROM learning_events WHERE id = ?1",
+            )
+            .bind(entity_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let is_local_only: i64 = sqlx::Row::try_get(&row, "is_local_only").unwrap_or(0);
+            if is_local_only != 0 {
+                return Ok(None);
+            }
+            let event_type_str: String = sqlx::Row::try_get(&row, "event_type")?;
+            let payload_json: String = sqlx::Row::try_get(&row, "payload_json")?;
+            let payload = serde_json::from_str(&payload_json)
+                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+            let event = crate::models::learning_event::LearningEvent {
+                seq: sqlx::Row::try_get(&row, "seq")?,
+                id: sqlx::Row::try_get(&row, "id")?,
+                idempotency_key: sqlx::Row::try_get(&row, "idempotency_key")?,
+                schema_version: sqlx::Row::try_get(&row, "schema_version")?,
+                event_type: crate::models::learning_event::LearningEventType::from_db_str(&event_type_str)?,
+                actor: sqlx::Row::try_get(&row, "actor")?,
+                surface: sqlx::Row::try_get(&row, "surface")?,
+                session_id: sqlx::Row::try_get(&row, "session_id")?,
+                goal_id: sqlx::Row::try_get(&row, "goal_id")?,
+                entity_kind: sqlx::Row::try_get(&row, "entity_kind")?,
+                entity_id: sqlx::Row::try_get(&row, "entity_id")?,
+                document_id: sqlx::Row::try_get(&row, "document_id")?,
+                is_local_only: false,
+                is_ai_excluded: sqlx::Row::try_get::<i64, _>(&row, "is_ai_excluded")? != 0,
+                payload,
+                occurred_at: sqlx::Row::try_get(&row, "occurred_at")?,
+                created_at: sqlx::Row::try_get(&row, "created_at")?,
+                retracted_by_event_id: sqlx::Row::try_get(&row, "retracted_by_event_id")?,
+            };
+            Ok(Some(serde_json::to_vec(&event).map_err(|e| {
+                PlethoraError::Internal(format!("Bootstrap learning_event payload: {e}"))
+            })?))
+        }
         _ => Ok(None),
     }
 }
@@ -491,6 +554,31 @@ mod tests {
             .find(|(entity_type, _)| entity_type == "review_result")
             .expect("review result staged");
         assert_eq!(review.1, "append_event");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_scan_fences_legacy_documents_at_reading_epoch_2() {
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO reading_owners (owner, epoch, writable, actor) VALUES ('local', 2, 0, 'actor-1')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed owner");
+        crate::golden_test_support::load_golden_corpus(&pool)
+            .await
+            .expect("seed corpus");
+
+        let progress = bootstrap_upload_scan(&pool).await.expect("bootstrap scan");
+        assert!(progress.phase != "error");
+
+        let doc_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sync_outbox WHERE entity_type = 'document'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("outbox count");
+        assert_eq!(doc_count, 0);
     }
 
     async fn seed_review_environment(pool: &Pool<Sqlite>) {

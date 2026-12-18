@@ -1,3 +1,4 @@
+import { permitsSurface } from "./distributionPolicy";
 /**
  * Platform capability registry (Change D — ios-feature-availability).
  *
@@ -68,6 +69,7 @@ export const PLATFORM_CAPABILITY_IDS = [
   "tab_rss",
   "tab_newsletter",
   "tab_analytics",
+  "tab_learning_insights",
   "tab_podcast",
   "tab_audiobook",
   "tab_knowledge_sphere",
@@ -154,6 +156,7 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<
   tab_rss: { id: "tab_rss", platforms: {} },
   tab_newsletter: { id: "tab_newsletter", platforms: {} },
   tab_analytics: { id: "tab_analytics", platforms: {} },
+  tab_learning_insights: { id: "tab_learning_insights", platforms: { web: unavailable() } },
   tab_podcast: { id: "tab_podcast", platforms: {} },
   tab_audiobook: { id: "tab_audiobook", platforms: {} },
   tab_knowledge_sphere: { id: "tab_knowledge_sphere", platforms: {} },
@@ -337,7 +340,7 @@ export function getPlatformCapability(
     string,
     PlatformCapabilityDefinition | undefined
   >)[id];
-  if (!def) {
+  if (!Object.hasOwn(PLATFORM_CAPABILITY_REGISTRY, id) || !def) {
     // Dev warning — surfaced in development/simulator builds only.
     if (import.meta.env?.DEV) {
       console.error(
@@ -352,7 +355,7 @@ export function getPlatformCapability(
   // Store-profile invariant: APK-install-class surfaces are unavailable on
   // EVERY platform in store builds (no self-update / sideload in store apps).
   const profile = options.buildProfile ?? BUILD_PROFILE;
-  if (def.apkInstallClass && profile === "store") {
+  if (!permitsSurface(id) || (def.apkInstallClass && profile === "store")) {
     return unavailable(
       "unsupported_platform",
       "platform.unavailable.storeBuild"

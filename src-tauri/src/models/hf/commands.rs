@@ -6,6 +6,7 @@ use super::hf_client::{
     build_file_index, clean_revision, fetch_repo_info, hf_metadata_client, params_millions,
     parse_repo_input, repo_display_name, HfFile, RepoInput,
 };
+use super::laya_catalog::{TYPED_DECISIONS_FILES, TYPED_DECISIONS_REPO, TYPED_DECISIONS_REVISION};
 use super::manager::{
     app_data_dir, install, install_dir_for, is_pinned_nemotron_repo, is_pinned_whistle_repo,
     model_id_for, nemotron_asr_catalog_entry, registry_list, resolve_install_target,
@@ -371,11 +372,13 @@ pub async fn hf_install_model(
     repo_input: String,
     runtime: String,
     artifact_kind: String,
+    expected_sha256: Option<String>,
+    expected_tokenizer_sha256: Option<String>,
 ) -> Result<InstalledHfModel> {
     let parsed: RepoInput = parse_repo_input(&repo_input)?;
     let runtime = parse_runtime_arg(&runtime)?;
 
-    let target: InstallTarget =
+    let mut target: InstallTarget =
         if is_pinned_nemotron_repo(&parsed.repo_id) && runtime == HfRuntime::NemotronAsr {
             resolve_pinned_nemotron_install_target(&app_handle)
                 .await
@@ -389,6 +392,115 @@ pub async fn hf_install_model(
                 .await
                 .map_err(|e| PlethoraError::Internal(e.to_string()))?
         };
+
+    // Catalog downloads pin both the weights and tokenizer to the immutable
+    // Hub revision. Some tokenizer files are ordinary Git blobs, so the Hub
+    // does not publish an LFS SHA for them; in that case the catalog's digest
+    // becomes the downloader's expected hash. When Hub metadata does publish a
+    // digest, it must agree with the catalog before any bytes are downloaded.
+    let expected_digests = [
+        ("model.safetensors", expected_sha256.as_deref()),
+        (
+            "tokenizer/tokenizer.json",
+            expected_tokenizer_sha256.as_deref(),
+        ),
+    ];
+    if expected_digests
+        .iter()
+        .any(|(_, expected)| expected.is_some())
+    {
+        if runtime != HfRuntime::LayaDecision {
+            return Err(PlethoraError::Validation(
+                "An expected model digest is only supported for Laya downloads.".into(),
+            ));
+        }
+        if expected_digests
+            .iter()
+            .any(|(_, expected)| expected.is_none())
+        {
+            return Err(PlethoraError::Validation(
+                "Pinned Laya downloads require hashes for both weights and tokenizer.".into(),
+            ));
+        }
+
+        for (path, expected_sha256) in expected_digests {
+            let Some(expected_sha256) = expected_sha256 else {
+                continue;
+            };
+            if expected_sha256.len() != 64
+                || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(PlethoraError::Validation(format!(
+                    "Pinned Laya digest for {path} is not a SHA-256."
+                )));
+            }
+            let actual_sha256 = target
+                .artifact
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .and_then(|file| {
+                    file.sha256.as_deref().or_else(|| {
+                        target
+                            .file_metadata
+                            .get(path)
+                            .and_then(|metadata| metadata.sha256.as_deref())
+                    })
+                });
+            if let Some(actual_sha256) = actual_sha256 {
+                if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+                    return Err(PlethoraError::Validation(format!(
+                        "Laya checkpoint integrity check failed for {path}: expected SHA-256 {}, but the Hugging Face revision reports {}.",
+                        expected_sha256, actual_sha256
+                    )));
+                }
+            }
+            let Some(file) = target
+                .artifact
+                .files
+                .iter_mut()
+                .find(|file| file.path == path)
+            else {
+                return Err(PlethoraError::Validation(format!(
+                    "Pinned Laya artifact is missing {path}."
+                )));
+            };
+            file.sha256 = Some(expected_sha256.to_string());
+        }
+    }
+
+    // A complete typed-decisions checkpoint includes several small Git blobs
+    // for which the Hub API does not publish SHA-256 metadata. The reviewed
+    // commit has local pins for those files, so verify any Hub-provided digest
+    // and carry the catalog digest into the ordinary installer integrity gate.
+    if target.repo_id.eq_ignore_ascii_case(TYPED_DECISIONS_REPO)
+        && target.revision == TYPED_DECISIONS_REVISION
+    {
+        for (path, expected_sha256) in TYPED_DECISIONS_FILES {
+            let Some(file) = target
+                .artifact
+                .files
+                .iter_mut()
+                .find(|file| file.path == *path)
+            else {
+                return Err(PlethoraError::Validation(format!(
+                    "Pinned Laya checkpoint is missing {path}."
+                )));
+            };
+            let published = file.sha256.as_deref().or_else(|| {
+                target
+                    .file_metadata
+                    .get(*path)
+                    .and_then(|metadata| metadata.sha256.as_deref())
+            });
+            if published.is_some_and(|digest| !digest.eq_ignore_ascii_case(expected_sha256)) {
+                return Err(PlethoraError::Validation(format!(
+                    "Laya checkpoint integrity metadata changed for {path}."
+                )));
+            }
+            file.sha256 = Some((*expected_sha256).to_string());
+        }
+    }
 
     // Server-side hard gate: re-run the disk check so an artifact that no
     // longer fits (or a Not-Recommended override) can never install a model

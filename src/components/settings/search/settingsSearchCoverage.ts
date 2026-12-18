@@ -50,13 +50,14 @@ export const SETTINGS_SEARCH_COVERAGE: readonly SettingsSearchCoverageRow[] = [
     catalogPrefixes: ["section.appearance", "appearance."],
     exclusions: [
       "Individual theme cards are a user-created/dynamic collection; the Theme group is the stable destination.",
+      "Image-theme animation stays indexed at a stable target; when no GIF theme is active, that target reveals the existing From Image prerequisite.",
       "Line Height is a disabled placeholder and is not indexed.",
       "Companion speech/comments/encouragement are indexed only while the companion is enabled.",
     ],
   },
   {
     section: SettingsTab.Learning,
-    sources: ["LearningSettings.tsx"],
+    sources: ["LearningSettings.tsx", "GuidedSessionSettings.tsx"],
     catalogPrefixes: ["section.learning", "learning."],
     exclusions: [
       "Per-deck/tag override rows are user-created values; the scoped-overrides group is indexed when FSRS is active.",
@@ -69,6 +70,7 @@ export const SETTINGS_SEARCH_COVERAGE: readonly SettingsSearchCoverageRow[] = [
     catalogPrefixes: ["section.smart-queue", "smartQueue."],
     exclusions: [
       "Individual ranking knobs are one repeated editor template; the ranking group covers them.",
+      "The reading and rating dock positions are configured in the session’s Queue Settings, outside the global Settings tree.",
       "Model download controls are consequential actions and are reached through the ranking group, not invoked by search.",
     ],
   },
@@ -99,7 +101,8 @@ export const SETTINGS_SEARCH_COVERAGE: readonly SettingsSearchCoverageRow[] = [
   {
     section: SettingsTab.AI,
     sources: [
-      "AIProviderSettings.tsx",
+      "AIProviderSettings.tsx", "SubscriptionProviderSettings.tsx",
+      "AntigravityDiagramSettings.tsx",
       "FeatureReadinessPanel.tsx",
       "AIDiagnosticsModal.tsx",
       "LLMProviderSettings.tsx",
@@ -147,10 +150,12 @@ export const SETTINGS_SEARCH_COVERAGE: readonly SettingsSearchCoverageRow[] = [
   },
   {
     section: SettingsTab.Integrations,
-    sources: ["IntegrationSettings.tsx", "NotebookLMWorkspace.tsx", "../media/YouTubePlaylistManager.tsx"],
-    catalogPrefixes: ["section.integrations", "integrations.", "setting-youtube-cookie-file"],
+    sources: ["IntegrationSettings.tsx", "NotebookLMWorkspace.tsx", "../media/YouTubePlaylistManager.tsx",
+      "HealthWearablesSettings.tsx", "../health/DataSourcesPanel.tsx"],
+    catalogPrefixes: ["section.integrations", "integrations."],
     exclusions: [
       "Vault paths, cookies, and tokens are private values and are not indexed.",
+      "Wearable scope, order, and consent history are reached through groups. Search never opens device permissions, reads selected files, or deletes data.",
       "Sync/test actions are consequential and are reached through their configuration groups.",
       "Public API/Webhooks and NotebookLM are omitted where the product/platform gate is unavailable.",
       "User-created playlist titles and URLs are personal media data and are not indexed in settings search.",
@@ -212,6 +217,14 @@ export const SETTINGS_SEARCH_COVERAGE: readonly SettingsSearchCoverageRow[] = [
     exclusions: [
       "Embedding API keys and indexed document contents are private values.",
       "Backfill/pause/reset index actions are consequential; search reveals the index group rather than executing them.",
+    ],
+  },
+  {
+    section: SettingsTab.Diagnostics,
+    sources: ["DiagnosticsSettingsPanel.tsx"],
+    catalogPrefixes: ["section.diagnostics", "diagnostics."],
+    exclusions: [
+      "Clear diagnostic history and developer fault harness triggers are consequential/dev-only and never executed by search.",
     ],
   },
 ];

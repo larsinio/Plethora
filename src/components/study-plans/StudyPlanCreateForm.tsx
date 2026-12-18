@@ -1,3 +1,4 @@
+import { useSettingsStore } from "../../stores/settingsStore";
 /**
  * Study Plan Creation Form component.
  *
@@ -24,6 +25,12 @@ import { resolveStudySourceScope } from '../../api/study-sources';
 import { studyErrorMessage } from '../../lib/study-plans/studyErrorMessage';
 import { SourceScopePicker } from './SourceScopePicker';
 import { CurriculumGenerator } from './CurriculumGenerator';
+import {
+  LanguageProfileSection,
+  PlanLanguageDisclosure,
+  EMPTY_LANGUAGE_LINKAGE,
+  type StudyPlanLanguageLinkage,
+} from './LanguageProfileSection';
 import { Button } from '../md3/Button';
 import { StudyPlansScrollContainer } from './StudyPlansScrollContainer';
 import { t as translateRecentFeature, useI18n } from "../../lib/i18n";
@@ -73,6 +80,11 @@ export const StudyPlanCreateForm: React.FC<StudyPlanCreateFormProps> = ({
     tagIds: initialPrefill?.tagIds ?? [],
   });
 
+  const languageLearningEnabled = useSettingsStore((state) => state.settings.languageLearning?.enabled === true);
+  const [languageLinkage, setLanguageLinkage] = useState<StudyPlanLanguageLinkage>(
+    EMPTY_LANGUAGE_LINKAGE
+  );
+
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -117,6 +129,11 @@ export const StudyPlanCreateForm: React.FC<StudyPlanCreateFormProps> = ({
         knowledgeAuthority: knowledgePolicy === 'model-only'
           ? { kind: 'model-only' }
           : { kind: 'library', policy: knowledgePolicy },
+        languageProfileId: languageLearningEnabled ? languageLinkage.languageProfileId : null,
+        targetProficiency: languageLearningEnabled ? languageLinkage.targetProficiency : null,
+        languageFocus: languageLearningEnabled && languageLinkage.languageFocus?.freeText?.trim()
+          ? { freeText: languageLinkage.languageFocus.freeText.trim() }
+          : null,
       };
       const detail = await createPlanAction(input);
 
@@ -367,6 +384,11 @@ export const StudyPlanCreateForm: React.FC<StudyPlanCreateFormProps> = ({
             })}
           </div>
         </fieldset>
+
+        {/* Optional Language Profile Linkage */}
+        <PlanLanguageDisclosure profileId={languageLinkage.languageProfileId}>
+          <LanguageProfileSection value={languageLinkage} onChange={setLanguageLinkage} />
+        </PlanLanguageDisclosure>
 
         {/* Material Scope */}
         {knowledgePolicy === 'model-only' ? (

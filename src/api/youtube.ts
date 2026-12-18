@@ -4,7 +4,7 @@
  * For full YouTube API features, API key would be required
  */
 
-import { isTauri, isNativeMobile } from "../lib/tauri";
+import { isTauri } from "../lib/tauri";
 
 /**
  * YouTube video metadata
@@ -79,7 +79,7 @@ export type { YouTubeTranscriptSegment };
  */
 export function extractYouTubeID(url: string): string | null {
   const patterns = [
-    /(?:youtube\.com\/watch\?v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/,
+    /(?:youtube\.com\/watch\?(?:[^#]*&)?v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/,
     /youtube\.com\/embed\/([a-zA-Z0-9_-]{11})/,
     /youtube\.com\/v\/([a-zA-Z0-9_-]{11})/,
     /youtube\.com\/shorts\/([a-zA-Z0-9_-]{11})/,
@@ -188,8 +188,6 @@ export async function fetchYouTubeVideoInfo(videoId: string): Promise<YouTubeVid
     try {
       const { invokeCommand } = await import("../lib/tauri");
       // The Rust command is `get_youtube_video_info` and takes a full watch URL
-      // (yt-dlp resolves it), not a bare videoId. Tauri auto-converts the
-      // snake_case response fields to camelCase.
       const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
       const result = await invokeCommand<YouTubeVideo | null>("get_youtube_video_info", { url: watchUrl });
       if (result) {
@@ -232,33 +230,6 @@ export async function fetchYouTubeVideoInfo(videoId: string): Promise<YouTubeVid
     console.error("[YouTube] oEmbed fetch failed:", error);
   }
 
-  // Method 3: Try noembed.com as fallback
-  try {
-    const noembedResponse = await fetch(
-      `https://noembed.com/embed?url=https://www.youtube.com/watch?v=${videoId}`,
-      { signal: AbortSignal.timeout(5000) }
-    );
-    if (noembedResponse.ok) {
-      const data = await noembedResponse.json();
-      return {
-        id: videoId,
-        title: data.title || "YouTube Video",
-        description: data.description || "",
-        channel: data.author_name || "Unknown Channel",
-        channelId: "",
-        duration: 0,
-        viewCount: 0,
-        uploadDate: "",
-        thumbnail: data.thumbnail_url || getYouTubeThumbnail(videoId),
-        publishDate: "",
-        tags: [],
-        category: "",
-        liveContent: false,
-      };
-    }
-  } catch (error) {
-    console.error("[YouTube] noembed fetch failed:", error);
-  }
 
   // Method 4: Last resort - return basic info with known thumbnail URL
   // This allows import even when APIs fail
@@ -281,11 +252,6 @@ export async function fetchYouTubeVideoInfo(videoId: string): Promise<YouTubeVid
 }
 
 /**
- * Fetch YouTube transcript
- *
- * Desktop: Uses the backend yt-dlp via the `get_youtube_transcript_by_id` command.
- * Web / native mobile: Uses the hosted readsync.org transcript API via
- * youtubeTranscriptBrowser (yt-dlp can't run on Android/iOS).
  */
 export async function fetchYouTubeTranscript(videoId: string): Promise<YouTubeTranscriptSegment[]> {
   try {
@@ -306,7 +272,7 @@ export async function fetchYouTubeTranscript(videoId: string): Promise<YouTubeTr
     throw new Error(
       error instanceof Error
         ? error.message
-        : "Failed to fetch transcript. YouTube may be blocking the request."
+        : "No local transcript. Import an authorized caption file."
     );
   }
 }
@@ -338,14 +304,66 @@ export async function searchYouTube(_query: string): Promise<YouTubeSearchResult
   return [];
 }
 
-/**
- * Fetch YouTube playlist info
- */
-export async function fetchYouTubePlaylist(_playlistId: string): Promise<YouTubePlaylist | null> {
-  console.warn(
-    "YouTube playlist fetching requires backend processing (yt-dlp). " +
-    "This will be available in the Tauri backend."
-  );
+export async function fetchYouTubePlaylist(urlOrPlaylistId: string): Promise<YouTubePlaylist | null> {
+  const trimmed = (urlOrPlaylistId || "").trim();
+  if (!trimmed) return null;
+
+  const playlistId = extractPlaylistID(trimmed) || (trimmed.startsWith("http") ? null : trimmed);
+  if (!playlistId) return null;
+
+  try {
+    const {
+      isYouTubeApiEnabled,
+      fetchPlaylistInfo,
+      fetchVideoDurations,
+      parseDuration,
+    } = await import("../lib/youtubeDataApi");
+
+    if (isYouTubeApiEnabled()) {
+      const apiPlaylist = await fetchPlaylistInfo(playlistId);
+      let durationMap = new Map<string, string>();
+      try {
+        durationMap = await fetchVideoDurations(apiPlaylist.videos.map((v) => v.videoId));
+      } catch (durationError) {
+        console.warn("[YouTube] Failed to fetch playlist video durations:", durationError);
+      }
+
+      const videos: YouTubeVideo[] = apiPlaylist.videos.map((item) => {
+        const isoDuration = durationMap.get(item.videoId) || item.duration;
+        return {
+          id: item.videoId,
+          title: item.title || "YouTube Video",
+          description: item.description || "",
+          channel: apiPlaylist.channelTitle || "Unknown Channel",
+          channelId: apiPlaylist.channelId || "",
+          duration: isoDuration ? parseDuration(isoDuration) : 0,
+          viewCount: 0,
+          uploadDate: "",
+          thumbnail: item.thumbnail || getYouTubeThumbnail(item.videoId, "high"),
+          publishDate: "",
+          tags: [],
+          category: "",
+          liveContent: false,
+        };
+      });
+
+      return {
+        id: apiPlaylist.id || playlistId,
+        title: apiPlaylist.title || "YouTube Playlist",
+        description: apiPlaylist.description || "",
+        channel: apiPlaylist.channelTitle || "Unknown Channel",
+        channelId: apiPlaylist.channelId || "",
+        videoCount: apiPlaylist.itemCount || videos.length,
+        thumbnail:
+          apiPlaylist.thumbnail ||
+          videos[0]?.thumbnail ||
+          (videos[0] ? getYouTubeThumbnail(videos[0].id, "high") : ""),
+        videos,
+      };
+    }
+  } catch (error) {
+    console.error("[YouTube] YouTube Data API playlist fetch failed:", error);
+  }
 
   return null;
 }
@@ -476,43 +494,4 @@ export function getYouTubeURLType(url: string): "video" | "playlist" | "channel"
   if (extractPlaylistID(url)) return "playlist";
   if (extractChannelID(url)) return "channel";
   return "unknown";
-}
-
-/**
- * YouTube API client using yt-dlp (Tauri command placeholder)
- * These will be implemented in the Rust backend
- */
-
-/**
- * Download YouTube video using yt-dlp
- */
-export async function downloadYouTubeVideo(
-  _url: string,
-  _quality: "best" | "1080p" | "720p" | "480p" | "audio" = "best"
-): Promise<string> {
-  throw new Error("Download requires Tauri backend - will be implemented in Rust");
-}
-
-/**
- * Extract YouTube video info using yt-dlp
- */
-export async function extractYouTubeInfoWithYTDLP(_url: string): Promise<YouTubeVideo | null> {
-  throw new Error("Extraction requires Tauri backend - will be implemented in Rust");
-}
-
-/**
- * Get available formats for a YouTube video
- */
-export async function getYouTubeFormats(_videoId: string): Promise<
-  Array<{
-    format_id: string;
-    ext: string;
-    quality: string;
-    filesize: number;
-    vcodec: string;
-    acodec: string;
-  }>
-> {
-  // This will be a Tauri command
-  throw new Error("Format listing requires Tauri backend - will be implemented in Rust");
 }

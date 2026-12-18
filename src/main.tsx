@@ -93,6 +93,13 @@ if (typeof window !== 'undefined') {
     // growth D6): one record per signature, capped, inert unless diagnostics
     // are enabled — replaces the unbounded __plethoraTestErrors array.
     recordError({ type: "error", message: String(message), stack: e.error?.stack });
+    emitDiagnostic({
+      level: "error",
+      subsystem: "frontend_rendering",
+      component: "window_onerror",
+      event: String(message).slice(0, 200),
+      metadata: { error_type: "uncaught_error" },
+    });
 
     if (root && !isMounted) {
       const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -113,6 +120,13 @@ if (typeof window !== 'undefined') {
 
     console.error("[Unhandled Rejection]", message);
     recordError({ type: "unhandledrejection", message, stack: reason?.stack });
+    emitDiagnostic({
+      level: "error",
+      subsystem: "frontend_rendering",
+      component: "unhandledrejection",
+      event: message.slice(0, 200),
+      metadata: { error_type: "unhandled_rejection" },
+    });
   });
 }
 
@@ -125,15 +139,20 @@ import { HashRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import { initializePWA } from "./lib/pwa";
-import { isTauri } from "./lib/tauri";
+import { invokeCommand, isNativeMobile, isTauri } from "./lib/tauri";
+import { afterLocalStartupReady } from "./lib/startupOptionalWork";
 import { GlobalAudioHost } from "./components/audio/GlobalAudioHost";
 import { logBuildFingerprint } from "./lib/buildDiagnostics";
 import { installNetworkDebugInstrumentation, isNetworkDebugEnabled } from "./debug/networkDebug";
 import { installConsoleLogcatBridge } from "./lib/consoleLogcatBridge";
 import { installLivenessHeartbeat } from "./diagnostics/livenessHeartbeat";
+import { emitDiagnostic } from "./lib/diagnostics/client";
+import { installJsResponsivenessMonitor } from "./lib/diagnostics/jsResponsiveness";
 
 const MainLayout = lazy(() => import("./components/layout/MainLayout").then(({ MainLayout: layout }) => ({ default: layout })));
 const DevPerformanceMonitor = lazy(() => import("./components/common/PerformanceMonitor").then(({ DevPerformanceMonitor: monitor }) => ({ default: monitor })));
+const PreviousSessionNotice = lazy(() => import("./components/diagnostics/PreviousSessionNotice").then(({ PreviousSessionNotice: notice }) => ({ default: notice })));
+const IncidentHistoryModal = lazy(() => import("./components/diagnostics/IncidentHistoryModal").then(({ IncidentHistoryModal: modal }) => ({ default: modal })));
 const Toast = lazy(() => import("./components/common/Toast").then(({ Toast: toast }) => ({ default: toast })));
 const OnDeviceRunIndicator = lazy(() => import("./components/common/OnDeviceRunIndicator").then(({ OnDeviceRunIndicator: indicator }) => ({ default: indicator })));
 const Modal = lazy(() => import("./components/common/Modal").then(({ Modal: modal }) => ({ default: modal })));
@@ -147,6 +166,22 @@ import { LanguageProfileProvider } from "./contexts/LanguageProfileContext";
 const AuthCallback = lazy(() => import("./routes/auth-callback").then(({ default: route }) => ({ default: route })));
 const ScreenshotOverlay = lazy(() => import("./routes/screenshot-overlay").then(({ default: route }) => ({ default: route })));
 
+
+function PreviousSessionHost() {
+  const [incidentId, setIncidentId] = useState<string | null | undefined>(undefined);
+  return (
+    <>
+      <PreviousSessionNotice onViewIncident={(id) => setIncidentId(id ?? null)} />
+      {incidentId !== undefined && (
+        <IncidentHistoryModal
+          open={true}
+          initialIncidentId={incidentId}
+          onClose={() => setIncidentId(undefined)}
+        />
+      )}
+    </>
+  );
+}
 
 function PageLoader() {
   return (
@@ -281,22 +316,10 @@ try {
   // Settings not yet available — CSS falls through to system-ui.
 }
 
-function runAfterFirstPaint(task: () => void, idleTimeout = 3000) {
-  const scheduleIdle = () => {
-    type IdleWindow = Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-    };
-    const win = window as IdleWindow;
-    if (typeof win.requestIdleCallback === "function") {
-      win.requestIdleCallback(task, { timeout: idleTimeout });
-    } else {
-      setTimeout(task, Math.min(idleTimeout, 1500));
-    }
-  };
-
-  requestAnimationFrame(() => {
-    requestAnimationFrame(scheduleIdle);
-  });
+function StartupAnalytics() {
+  const [ready, setReady] = useState(false);
+  useEffect(() => afterLocalStartupReady(() => setReady(true)), []);
+  return ready ? <Analytics /> : null;
 }
 
 // Mount React before optional startup integrations. These integrations are
@@ -345,7 +368,7 @@ if (marketingCaptureActive) {
 // registry; populate it after the first paint and keep the public shape intact.
 if (typeof window !== "undefined") {
   (window as unknown as { plethora: { stores: Record<string, unknown> } }).plethora = { stores: {} };
-  runAfterFirstPaint(() => {
+  afterLocalStartupReady(() => {
     import("./stores")
       .then((stores) => {
         (window as unknown as { plethora: { stores: Record<string, unknown> } }).plethora.stores = {
@@ -371,7 +394,33 @@ if (typeof window !== "undefined") {
 // selected provider after hydration on every native startup so HTTP AI routes
 // see exactly the same provider as the desktop assistant.
 if (isTauri()) {
-  runAfterFirstPaint(() => {
+  afterLocalStartupReady(() => {
+    void import("./lib/ai/assistant/panelConversationStorage")
+      .then(({ compactNativeAssistantPanelCache }) => compactNativeAssistantPanelCache())
+      .catch((error) => console.warn("[startup] Could not compact the assistant history cache:", error));
+  });
+  afterLocalStartupReady(() => {
+    void invokeCommand("start_optional_runtime").catch((error) => {
+      console.warn("[startup] Optional native services failed:", error);
+    });
+  });
+  if (!isNativeMobile()) {
+    afterLocalStartupReady(() => {
+      void import("./stores/settingsStore")
+        .then(async ({ useSettingsStore }) => {
+          const autoStart = useSettingsStore.getState().settings.daqe?.autoStartLaya;
+          if (!autoStart) return;
+          const { startLayaServer } = await import("./api/layaRuntime");
+          await startLayaServer();
+          const { useSmartFeedsStore } = await import("./stores/smartFeedsStore");
+          await useSmartFeedsStore.getState().loadCapabilities();
+        })
+        .catch((error) => {
+          console.warn("[startup] Laya auto-launch failed:", error);
+        });
+    });
+  }
+  afterLocalStartupReady(() => {
     import("./stores/llmProvidersStore")
       .then(({ syncPrimaryProviderToNativeAI, useLLMProvidersStore }) =>
         syncPrimaryProviderToNativeAI(useLLMProvidersStore.getState().providers),
@@ -384,7 +433,7 @@ if (isTauri()) {
 
 // Keep the in-app reminder alive on every surface. The scheduler is deliberately
 // deferred until after the first paint so local boot remains responsive.
-runAfterFirstPaint(() => {
+afterLocalStartupReady(() => {
   import("./lib/feedback/reminderScheduler")
     .then(({ startReminderScheduler }) => startReminderScheduler())
     .catch((error) => console.error("[feedback] scheduler failed to load:", error));
@@ -393,7 +442,7 @@ runAfterFirstPaint(() => {
 // Background Rust transcription flows cannot read WebView localStorage. Keep a
 // secret-free mirror of the selected provider/model/language in app_settings,
 // but do not let this optional bridge delay the first interactive render.
-runAfterFirstPaint(() => {
+afterLocalStartupReady(() => {
   import("./lib/transcriptionConfigMirror")
     .then(({ startTranscriptionConfigMirror }) => startTranscriptionConfigMirror())
     .catch((error) => console.error("[transcription] config mirror failed to load:", error));
@@ -404,7 +453,7 @@ runAfterFirstPaint(() => {
 // identity (including access-token validity) is established first, so any
 // billing-triggered entitlement refresh resolves against a mirrored session
 // or is safely superseded by the generation guard in entitlementStore.
-runAfterFirstPaint(() => {
+afterLocalStartupReady(() => {
   import("./stores/accountStore")
     .then(({ useAccountStore }) => {
       const bootstrapAccount = () => {
@@ -434,7 +483,7 @@ runAfterFirstPaint(() => {
 // implement-native-ios-storekit2-billing §3.4): iOS → AppStoreBillingProvider
 // (native StoreKit 2); other platforms → dev-only mock. Also performs relaunch
 // reconciliation of any pending transaction JWS payloads.
-runAfterFirstPaint(() => {
+afterLocalStartupReady(() => {
   import("./stores/billingStore")
     .then(({ useBillingStore }) => useBillingStore.getState().init())
     .catch((error) => console.error('[billing] startup init failed:', error));
@@ -442,17 +491,17 @@ runAfterFirstPaint(() => {
 
 // One-time removal of real-time-sync residue (y-indexeddb databases, stale
 // localStorage keys) on installs that predate the sync removal.
-runAfterFirstPaint(() => {
-  import("./lib/syncResidueCleanup").then(({ runSyncResidueCleanup }) =>
-    runSyncResidueCleanup(),
-  );
+afterLocalStartupReady(() => {
+  void import("./lib/syncResidueCleanup")
+    .then(({ runSyncResidueCleanup }) => runSyncResidueCleanup())
+    .catch((error) => console.warn("[startup] Sync cleanup unavailable:", error));
 });
 
 // Idempotent legacy-audiobook → Audio Edition migration (openspec change
 // add-audio-editions-and-hands-free-study-mode, task 1.5). Guarded by a
 // localStorage completion flag plus per-document edition checks, so repeated
 // startups are cheap no-ops.
-runAfterFirstPaint(() => {
+afterLocalStartupReady(() => {
   import("./utils/audioEditionMigration")
     .then(({ runLegacyAudiobookMigration }) => runLegacyAudiobookMigration())
     .then(({ migratedCount }) => {
@@ -518,18 +567,28 @@ import('./lib/paidConsent/registerPaidConsentHandler')
     console.error('[Paid Consent] Handler registration failed:', error);
   });
 
-// Cloud-AI first-use disclosure presenter (Change C §4): the modal shown once
-// per provider class before content is sent to a cloud AI provider. The gate
-// (src/lib/privacy/cloudAiDisclosure.ts) consults it at every cloud-AI entry
-// point; without this registration headless contexts proceed un-persisted.
-import('./lib/privacy/cloudAiDisclosureUi')
-  .then(({ defaultCloudAiDisclosurePresenter }) => {
-    return import('./lib/privacy/cloudAiDisclosure').then(
-      ({ setCloudAiDisclosurePresenter }) => {
-        setCloudAiDisclosurePresenter(defaultCloudAiDisclosurePresenter);
-      }
-    );
-  })
+// No cloud requests before the disclosure host and privacy settings are ready.
+Promise.all([
+  import('./lib/privacy/cloudAiDisclosureUi'),
+  import('./lib/privacy/cloudAiDisclosure'),
+  import('./stores/accountStore'),
+  import('./stores/settingsStore'),
+]).then(([ui, gate, account, settings]) => {
+  if (isTauri()) {
+    gate.setNativeRevocationHandler(() => {
+      void import("./lib/tauri").then(({ invokeCommand }) => invokeCommand("llm_revoke_dispatches")).catch(() => {});
+    });
+  }
+  gate.setCloudAiDisclosurePresenter(ui.defaultCloudAiDisclosurePresenter, () => {
+    const id = account.useAccountStore.getState().user?.id;
+    return {
+      profile: id ? `account:${id}` : "local",
+      strictLocalOnly: !account.useAccountStore.persist.hasHydrated() ||
+        !settings.useSettingsStore.persist.hasHydrated() ||
+        settings.useSettingsStore.getState().settings.ai.strictLocalOnly === true,
+    };
+  });
+})
   .catch((error) => {
     console.error('[Cloud AI Disclosure] Presenter registration failed:', error);
   });
@@ -567,6 +626,7 @@ reactRoot.render(
             </Suspense>
             <Suspense fallback={null}>
               <DevPerformanceMonitor />
+              <PreviousSessionHost />
               <Toast />
               {/* Optional ambient mascot companion — lazily loaded, renders
                   nothing unless the user enables it (Settings → Appearance). */}
@@ -580,7 +640,7 @@ reactRoot.render(
               <KindleImportDialogHost />
             </Suspense>
             {/* Only load Vercel Analytics in web/PWA mode, not in Tauri desktop */}
-            {!isTauri() && !marketingCaptureActive && <Analytics />}
+            {!isTauri() && !marketingCaptureActive && <StartupAnalytics />}
             {/* Knowledge Peck branded startup overlay (openspec change
                 knowledge-peck-startup-animation). Statically imported — it
                 must render before lazy routes resolve — and mounted as the
@@ -619,4 +679,5 @@ if (typeof document !== "undefined") {
   // session. The bootstrap-phase twin (main-bootstrap.ts) already stops on
   // startup settle.
   installLivenessHeartbeat();
+  installJsResponsivenessMonitor();
 }

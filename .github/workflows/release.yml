@@ -13,7 +13,7 @@ on:
         type: string
         default: ''
       windows_only:
-        description: 'Run only the windows-x86_64 job; skip all other platform/manifest jobs. Used to add the Windows installer to an existing release without touching its other assets.'
+        description: 'Run only the windows-x86_64 job; skip all other platform build jobs. Used to backfill the Windows installer to an existing release without touching its other assets, then regenerate latest.json once all artifacts are present (unless skip_manifest is true).'
         required: false
         type: boolean
         default: false
@@ -69,11 +69,10 @@ jobs:
     # the "Build sidecar binaries" step run BEFORE the "Build Tauri application"
     # step. When these were only set on the Tauri step, download-sidecars took
     # its `!bundleRuntime` early-exit on Windows and never created the
-    # pocket-tts / notebooklm .exe sidecars, so the bundler failed with
-    # "resource path `bin\pocket-tts-x86_64-pc-windows-msvc.exe` doesn't exist".
+    # notebooklm .exe sidecars, so the bundler failed with
+    # "resource path `bin\notebooklm-x86_64-pc-windows-msvc.exe` doesn't exist".
     env:
       NOTEBOOKLM_BUNDLE_RUNTIME: "1"
-      POCKET_TTS_BUNDLE_RUNTIME: "1"
 
     steps:
       - name: Checkout repository
@@ -227,13 +226,7 @@ jobs:
         if: matrix.os == 'macos'
         run: brew install create-dmg
 
-      # pocket-tts only publishes wheels for Python >=3.10,<3.15. The macOS
-      # runner's Homebrew `python3` rolls forward with the image (3.14 on
-      # 2026-10-15, 3.15 on 2026-10-19) and pip then refuses to resolve the
-      # package ("Could not find a version that satisfies the requirement
-      # pocket-tts"), failing the macOS leg before it builds anything. Pin a
-      # known-good interpreter and hand it to scripts/download-sidecars.js
-      # explicitly instead of trusting whatever `python3` points at.
+      # Use a known Python version for the bundled NotebookLM runtime.
       - name: Pin macOS Python for bundled runtimes
         if: matrix.os == 'macos'
         run: |
@@ -332,7 +325,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NOTEBOOKLM_BUNDLE_RUNTIME: "1"
-          POCKET_TTS_BUNDLE_RUNTIME: "1"
           LIBSQLITE3_SYS_USE_PKG_CONFIG: ${{ matrix.os == 'linux' && '1' || '0' }}
           SQLITE3_STATIC: ${{ matrix.os == 'linux' && '0' || '1' }}
           CARGO_BUILD_JOBS: "4"
@@ -499,7 +491,6 @@ jobs:
     # `prebuild` hook and sidecar step too, not just the Tauri build step.
     env:
       NOTEBOOKLM_BUNDLE_RUNTIME: "1"
-      POCKET_TTS_BUNDLE_RUNTIME: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -644,7 +635,6 @@ jobs:
           TAURI_BUNDLE_APPIMAGE: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NOTEBOOKLM_BUNDLE_RUNTIME: "1"
-          POCKET_TTS_BUNDLE_RUNTIME: "1"
           # Same OOM profile as the release matrix legs: the in-process
           # ThinLTO link of the final lib exceeded runner memory (runner agent
           # killed mid-compile, "runner received a shutdown signal"). LTO off
@@ -837,7 +827,6 @@ jobs:
         run: node scripts/download-sidecars.js
         env:
           NOTEBOOKLM_BUNDLE_RUNTIME: "1"
-          POCKET_TTS_BUNDLE_RUNTIME: "1"
 
       - name: Build Tauri application
         run: npx tauri build --no-bundle
@@ -847,7 +836,6 @@ jobs:
           SQLITE3_STATIC: "0"
           ZSTD_SYS_USE_PKG_CONFIG: "1"
           NOTEBOOKLM_BUNDLE_RUNTIME: "1"
-          POCKET_TTS_BUNDLE_RUNTIME: "1"
           # Same memory-tamed profile as the deb legs: serialized build, lld
           # for the final cdylib link, no LTO, codegen-units=16.
           RUSTFLAGS: -C link-arg=-lsqlite3 -C link-arg=-lzstd -C link-arg=-fuse-ld=lld
@@ -973,10 +961,11 @@ jobs:
     # every platform. Instead we run whenever the workflow isn't cancelled and
     # let the manifest script itself enforce that the artifacts it references
     # are present and signed (see the required-signature guard below).
-    # windows_only backfills skip it: latest.json on the existing release
-    # stays byte-identical so already-shipped updaters are untouched.
+    # Backfills (windows_only, linux_only, appimage_only) still run this job
+    # unless skip_manifest is set, so latest.json is generated and uploaded
+    # once all required platform artifacts are present on the release.
     needs: [release, release-appimage]
-    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && (inputs.windows_only || inputs.skip_manifest || inputs.arch_only)) }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && (inputs.skip_manifest || inputs.arch_only)) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -1110,10 +1099,9 @@ jobs:
     # not match what got uploaded, breaking in-place updates for every Linux
     # AppImage user), upload corruption, and manifest/asset mismatches.
     # Runs even when create-update-manifest failed, so a broken release is
-    # diagnosed here too. windows_only backfills skip manifest regeneration,
-    # so there is no new chain to verify.
+    # diagnosed here too.
     needs: [create-update-manifest]
-    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && (inputs.windows_only || inputs.skip_manifest || inputs.arch_only)) }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && (inputs.skip_manifest || inputs.arch_only)) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -1132,7 +1120,7 @@ jobs:
 
   sync-release-notes:
     needs: [create-update-manifest]
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.windows_only || inputs.skip_manifest || inputs.arch_only)) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.skip_manifest || inputs.arch_only)) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

@@ -401,6 +401,12 @@ function createContextMenus() {
       title: 'Create Image Occlusion in Plethora',
       contexts: ['image']
     });
+
+    chrome.contextMenus.create({
+      id: 'visual-clip-mirage',
+      title: '📸 Visual Clip (Mirage OCR + Figures)',
+      contexts: ['page']
+    });
   });
 }
 
@@ -418,7 +424,7 @@ function refreshContextMenus() {
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   switch (info.menuItemId) {
     case 'save-page':
-      await saveCurrentTab();
+      await saveCurrentTab(tab);
       break;
 
     case 'save-link':
@@ -448,8 +454,53 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     case 'create-image-occlusion':
       await createImageOcclusionFromBrowser(info, tab);
       break;
+
+    case 'visual-clip-mirage':
+      await visualClipMirage(tab);
+      break;
   }
 });
+
+async function visualClipMirage(tab) {
+  try {
+    const activeTab = tab || (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+    if (!activeTab) {
+      return { success: false, error: 'No active tab to capture' };
+    }
+    const dataUrl = await chrome.tabs.captureVisibleTab(activeTab.windowId, { format: 'png' });
+    const buildPayload = globalThis.IncrementumExtensionShared?.buildMirageClipPayload;
+    const payload = buildPayload
+      ? buildPayload({
+          dataUrl,
+          sourceUrl: activeTab.url,
+          title: activeTab.title,
+        })
+      : {
+          imageBase64: dataUrl.split(',')[1] || dataUrl,
+          mimeType: 'image/png',
+          sourceUrl: activeTab.url,
+          title: activeTab.title,
+        };
+
+    const config = await getApiConfig();
+    const headers = { 'Content-Type': 'application/json' };
+    if (config.apiKey) headers['X-API-Key'] = config.apiKey;
+
+    const resp = await fetch(`${config.baseUrl}/ai/mirage-clip`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      const text = await resp.text();
+      return { success: false, error: text || `HTTP ${resp.status}` };
+    }
+    const data = await resp.json();
+    return { success: true, ...data };
+  } catch (err) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
 
 async function openImageOcclusionEditor(imageUrl, tab) {
   if (!imageUrl || !tab?.id) {
@@ -958,6 +1009,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse(await createImageOcclusionCard(message.data || {}, sender.tab?.id));
           break;
 
+        case 'visualClipMirage':
+          sendResponse(await visualClipMirage(message.tab || sender.tab));
+          break;
+
         case 'createExtract': {
           if (message.data && message.data.text) {
             const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -1108,6 +1163,60 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'fetchPageExtractsFromServer': {
+          const targetUrl = (message.url || sender?.tab?.url || '').trim();
+          if (!targetUrl) {
+            sendResponse({ success: false, extracts: [] });
+            break;
+          }
+          await loadSettings();
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 3000);
+          try {
+            const resp = await fetch(
+              `${PLETHORA_BASE_URL}/api/browser-sync/extracts?url=${encodeURIComponent(targetUrl)}`,
+              { method: 'GET', signal: controller.signal }
+            );
+            clearTimeout(timeoutId);
+            if (!resp.ok) {
+              sendResponse({ success: false, extracts: [] });
+              break;
+            }
+            const data = await resp.json();
+            sendResponse({
+              success: Boolean(data && data.success),
+              extracts: Array.isArray(data?.extracts) ? data.extracts : []
+            });
+          } catch (_err) {
+            clearTimeout(timeoutId);
+            sendResponse({ success: false, extracts: [] });
+          }
+          break;
+        }
+
+        case 'deleteExtractOnServer': {
+          const extractId = (message.extractId || '').trim();
+          if (!extractId) {
+            sendResponse({ success: false });
+            break;
+          }
+          await loadSettings();
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 3000);
+          try {
+            const resp = await fetch(
+              `${PLETHORA_BASE_URL}/api/browser-sync/extracts/${encodeURIComponent(extractId)}`,
+              { method: 'DELETE', signal: controller.signal }
+            );
+            clearTimeout(timeoutId);
+            sendResponse({ success: resp.ok });
+          } catch (_err) {
+            clearTimeout(timeoutId);
+            sendResponse({ success: false });
+          }
+          break;
+        }
+
         default:
           sendResponse({ success: false, error: 'Unknown action' });
       }
@@ -1185,6 +1294,7 @@ async function saveCurrentTab(passedTab) {
 
     if (!tab || isInternalUrl(tab.url)) {
       console.error('[DEBUG] Cannot save - internal URL or no tab');
+      await sendInPageToast(tab?.id, false, 'Cannot save internal browser pages');
       return { success: false, error: 'Cannot save internal browser pages' };
     }
 
@@ -1194,7 +1304,13 @@ async function saveCurrentTab(passedTab) {
       await sendInPageToast(
         tab.id,
         true,
-        result.degraded ? result.message : 'Page saved to Plethora!'
+        (result.degraded || result.queued) ? result.message : 'Page saved to Plethora!'
+      );
+    } else {
+      await sendInPageToast(
+        tab.id,
+        false,
+        result.error ? `Failed to save page: ${result.error}` : 'Failed to save page'
       );
     }
 
@@ -1436,7 +1552,46 @@ async function capturePageContentFallback(tabId) {
   }
 }
 
+async function fetchLinkHtmlFallback(url) {
+  if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+    return null;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      signal: controller.signal
+    });
+    if (!response.ok) return null;
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('text/html') && !contentType.includes('application/xhtml+xml')) {
+      return null;
+    }
+    const html = await response.text();
+    if (!html || html.length > 2 * 1024 * 1024) {
+      return null;
+    }
+    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const extractedTitle = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+    return {
+      html_content: html,
+      title: extractedTitle
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function saveLink(url, sourceTabId, linkText) {
+  if (!url || isInternalUrl(url)) {
+    await sendInPageToast(sourceTabId, false, 'Cannot save internal browser link');
+    return { success: false, error: 'Cannot save internal browser link' };
+  }
+
   // Resolve a title without opening a tab — use link text or hostname
   let fallbackTitle = '';
   try {
@@ -1446,22 +1601,63 @@ async function saveLink(url, sourceTabId, linkText) {
   }
 
   const resolvedLinkText = typeof linkText === 'string' ? linkText.trim() : '';
-  const title = resolvedLinkText || fallbackTitle;
+  let title = resolvedLinkText || fallbackTitle;
+
+  if (globalThis.IncrementumExtensionShared?.isXStatusURL?.(url)) {
+    const result = await saveXThreadCapture(url, title, sourceTabId);
+    if (result.success) {
+      await sendInPageToast(
+        sourceTabId,
+        true,
+        result.queued ? result.message : 'Thread sent to Plethora!'
+      );
+    }
+    return result;
+  }
+
+  const fetched = await fetchLinkHtmlFallback(url);
+  if (fetched?.title && !resolvedLinkText) {
+    title = fetched.title;
+  }
+
+  const payload = {
+    url,
+    title,
+    text: '',
+    html_content: fetched?.html_content,
+    type: 'page'
+  };
 
   try {
-    const result = await sendToIncrementum({
-      url,
-      title,
-      text: '',
-      type: 'page'
-    });
-    const msg = result.success ? 'Link sent to Plethora!' : 'Failed to save link';
+    const result = await sendToIncrementum(payload);
+    if (!result.success && isRetryableConnectionError(result)) {
+      const queuedItem = await queueExtractForSync(payload);
+      const queuedMsg = 'Link cached and will sync when Plethora is available.';
+      await sendInPageToast(sourceTabId, true, queuedMsg);
+      return {
+        success: true,
+        queued: true,
+        queueId: queuedItem.queueId,
+        message: queuedMsg
+      };
+    }
+
+    const msg = result.success
+      ? (result.degraded ? result.message : 'Link sent to Plethora!')
+      : (result.error ? `Failed to save link: ${result.error}` : 'Failed to save link');
     await sendInPageToast(sourceTabId, result.success, msg);
     return result;
   } catch (error) {
     console.error('[DEBUG] Error in saveLink:', error);
-    await sendInPageToast(sourceTabId, false, 'Failed to save link — server unreachable');
-    return { success: false, error: error.message };
+    const queuedItem = await queueExtractForSync(payload);
+    const queuedMsg = 'Link cached and will sync when Plethora is available.';
+    await sendInPageToast(sourceTabId, true, queuedMsg);
+    return {
+      success: true,
+      queued: true,
+      queueId: queuedItem.queueId,
+      message: queuedMsg
+    };
   }
 }
 
@@ -1737,8 +1933,19 @@ async function sendInPageToast(tabId, success, message, options = {}) {
   if (!ENABLE_NOTIFICATIONS) {
     return;
   }
+  const showNativeNotification = () => {
+    if (chrome.notifications) {
+      chrome.notifications.create({
+        type: 'basic',
+        iconUrl: 'icons/icon48.png',
+        title: 'Plethora',
+        message: message
+      });
+    }
+  };
+
   try {
-    if (tabId) {
+    if (tabId && tabId > 0) {
       await safeSendTabMessage(tabId, {
         action: 'showSaveIndicator',
         text: message,
@@ -1748,18 +1955,11 @@ async function sendInPageToast(tabId, success, message, options = {}) {
         actionUrl: options.actionUrl
       });
     } else {
-      // Fallback to native notification when no tab context is available
-      if (chrome.notifications) {
-        chrome.notifications.create({
-          type: 'basic',
-          iconUrl: 'icons/icon48.png',
-          title: 'Plethora',
-          message: message
-        });
-      }
+      showNativeNotification();
     }
   } catch (error) {
     console.error('[DEBUG] Could not send in-page toast:', error.message);
+    showNativeNotification();
   }
 }
 

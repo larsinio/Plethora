@@ -1,6 +1,8 @@
 import { useDestinationAction, useDestinationActionStore } from "../../commandPalette/destinationActions";
 import { useSavedQueueActions, savedQueueIsApplied } from "../queue/useSavedQueueActions";
 import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import { createPortal } from "react-dom";
+import { clampMenuPosition } from "../../lib/contextMenus";
 import { useShallow } from "zustand/react/shallow";
 import {
   ArrowCounterClockwise,
@@ -91,9 +93,11 @@ import { QueueItemActionSheet } from "../queue/QueueItemActionSheet";
 import { scrollModeEntryProminentClasses } from "../queue/scrollModeEntry";
 import { getSessionStats, clearQueueSession } from "../../lib/queueSession";
 import { useI18n } from "../../lib/i18n";
+import { ReadingLibraryUpgrade } from "./ReadingLibraryUpgrade";
 import { ScheduleView } from "../schedule/ScheduleView";
 import { useIsActiveTab } from "../common/Tabs";
 import { useStartupStore } from "../../stores/startupStore";
+import { observeStartupSurface } from "../../lib/startupDiagnostics";
 import { useCollectionStore } from "../../stores/collectionStore";
 import { SavedQueueDropdown } from "../queue/SavedQueueDropdown";
 import { ManageSavedQueuesModal } from "../queue/ManageSavedQueuesModal";
@@ -610,6 +614,15 @@ export function ReviewQueueView({ onStartReview, onOpenDocument, onOpenScrollMod
     }
     return ordered;
   }, [items, queueMode, queueFilterMode, preset, searchQuery, selectedFileType, sessionCustomization, effectiveItemTypes, customSubset, queueSortMode, activeSavedQueue, orderingMode, strictManual]);
+
+  useEffect(() => {
+    if (!isActiveTab || !hasCompletedFirstLoad || isLoading || error) return;
+    return observeStartupSurface({
+      surface: "queue",
+      outcome: visibleItems.length ? "populated" : "empty",
+      queueItems: visibleItems.length,
+    });
+  }, [activeCollectionId, error, hasCompletedFirstLoad, isActiveTab, isLoading, visibleItems.length]);
 
   useEffect(() => {
     const container = queueScrollRef.current;
@@ -1221,6 +1234,7 @@ export function ReviewQueueView({ onStartReview, onOpenDocument, onOpenScrollMod
 
   return (
     <div className="h-full flex flex-col bg-cream pb-20 md:pb-0">
+      {queueMode === "reading" && <ReadingLibraryUpgrade />}
       <div {...tourAnchor("queueControls")} className="border-b border-border bg-card p-3 md:p-4">
         <div className="flex flex-col md:flex-row md:flex-wrap items-start md:items-center justify-between gap-3">
           <div className="w-full md:w-auto">
@@ -1614,7 +1628,7 @@ export function ReviewQueueView({ onStartReview, onOpenDocument, onOpenScrollMod
             </div>
           )}
 
-          {(isLoading && items.length === 0) ? (
+          {((isLoading || !hasCompletedFirstLoad) && items.length === 0 && !error) ? (
             <div className="text-center py-12 text-muted-foreground">{t("queue.loading")}</div>
           ) : visibleItems.length === 0 ? (
             sessionCustomization.semanticStudy?.enabled && sessionCustomization.semanticStudy?.focalTopic ? (
@@ -2343,7 +2357,15 @@ export function ReviewQueueView({ onStartReview, onOpenDocument, onOpenScrollMod
       </div>
 
       {/* Right-click Context Menu */}
-      {ctxPos && ctxItem && (
+      {ctxPos && ctxItem && createPortal(
+        (() => {
+          const clampedPos = clampMenuPosition(
+            ctxPos.x,
+            ctxPos.y,
+            { w: 230, h: 320 },
+            { w: window.innerWidth, h: window.innerHeight },
+          );
+          return (
         <>
           <div className="fixed inset-0 z-[9998]" onContextMenu={(e) => { e.preventDefault(); setCtxPos(null); setCtxItem(null); }} />
           <div
@@ -2351,7 +2373,7 @@ export function ReviewQueueView({ onStartReview, onOpenDocument, onOpenScrollMod
             role="menu"
             aria-label={translateRecentFeature("i18nAudit.ui.actions-for-var0.9c112300", {var0: ctxItem.documentTitle})}
             className="fixed z-[9999] bg-popover border border-border rounded-lg shadow-xl py-1 min-w-[220px] animate-in fade-in-0 zoom-in-95 duration-100"
-            style={{ left: ctxPos.x, top: ctxPos.y }}
+            style={{ left: clampedPos.x, top: clampedPos.y }}
           >
             {/* Study / Open */}
             <button
@@ -2474,6 +2496,9 @@ export function ReviewQueueView({ onStartReview, onOpenDocument, onOpenScrollMod
             )}
           </div>
         </>
+          );
+        })(),
+        document.body,
       )}
 
       <QueueItemActionSheet

@@ -25,6 +25,9 @@ export const CORE_ASSISTANT_IDENTITY =
 
 export const DEFAULT_MAX_VERBATIM_HISTORY_MESSAGES = 12;
 
+import { INLINE_VISUAL_INSTRUCTION } from "./inlineVisuals";
+import { buildUniversalVisualInstruction } from "../../visuals/agent/protocol";
+
 export interface ConversationHistoryTurn {
   id?: string;
   role: "user" | "assistant" | "system";
@@ -38,6 +41,7 @@ export interface ComposablePromptInput {
   scope: AssistantScope;
   systemInstruction?: string;
   userQuestion: string;
+  replyQuote?: string;
   sourceType?: "document" | "video" | "web" | "general";
   sourceTitle?: string;
   sourceId?: string;
@@ -55,6 +59,7 @@ export interface ComposablePromptInput {
   tools?: ReadonlyArray<ToolDefinitionLike>;
   isTwentyRules?: boolean;
   twentyRulesPrompt?: string;
+  activeVisualArtifacts?: Array<{ id: string; title: string; kind: string }>;
   memoryEnabled?: boolean;
   memoryContent?: string;
   history?: ReadonlyArray<ConversationHistoryTurn>;
@@ -152,6 +157,13 @@ export function rewriteFollowUpQueryWithHistory(
   return `${trimmed} (Context: ${contextTerms})`.slice(0, 600);
 }
 
+export function formatAssistantReplyQuote(quote: string): string {
+  return [
+    'Answer the question about this excerpt from a previous Assistant reply. References such as "this" refer to the excerpt.',
+    wrapUntrustedBlock("assistant-reply", quote),
+  ].join("\n");
+}
+
 export function assembleAssistantPrompt(
   input: ComposablePromptInput,
 ): AssembledAssistantPrompt {
@@ -176,6 +188,11 @@ export function assembleAssistantPrompt(
     }),
   );
 
+  systemSections.push(
+    input.activeVisualArtifacts && input.activeVisualArtifacts.length > 0
+      ? buildUniversalVisualInstruction({ activeArtifacts: input.activeVisualArtifacts })
+      : INLINE_VISUAL_INSTRUCTION
+  );
   if (input.systemInstruction?.trim()) systemSections.push(input.systemInstruction.trim());
 
   // 3. Security & Untrusted-Input Containment
@@ -309,7 +326,8 @@ export function assembleAssistantPrompt(
   const focusCue = input.sectionFocusLabel
     ? `[Focusing on Section: ${input.sectionFocusLabel}]\n\n`
     : "";
-  const userTextPrompt = `${focusCue}${input.userQuestion.trim()}`;
+  const quotedReply = input.replyQuote ? `${formatAssistantReplyQuote(input.replyQuote)}\n\n` : "";
+  const userTextPrompt = `${focusCue}${quotedReply}${input.userQuestion.trim()}`;
 
   // Construct final messages list
   const messages: LLMMessage[] = [

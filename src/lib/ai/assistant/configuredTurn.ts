@@ -1,4 +1,5 @@
 import { useSettingsStore } from "../../../stores/settingsStore";
+import { isSubscriptionProvider } from "../../../utils/llmProviderUtils";
 import { resolveAiPath } from "../provider";
 import { runTask } from "../tasks/runTask";
 import { runAssistantTurn, type AssistantTurnRequest } from "./orchestrator";
@@ -7,7 +8,7 @@ import { loadDocumentQaText } from "../../../features/documentQa/sectionContextR
 import { isVideoDocumentFileType } from "../../../features/documentQa/legacyContextWindow";
 import { extractDocumentText } from "../../../api/documents";
 import { trimToTokenWindow } from "../../../utils/tokenizer";
-import { PinnedCloudProvider, getActiveCloudConfig } from "../providers/cloudProvider";
+import { PinnedCloudProvider, getActiveConversationCloudConfig } from "../providers/cloudProvider";
 
 /** Shared configured adapter for surfaces that do not expose their own provider picker. */
 export async function runConfiguredAssistantTurn(options: Omit<AssistantTurnRequest, "provider"> & {
@@ -16,8 +17,8 @@ export async function runConfiguredAssistantTurn(options: Omit<AssistantTurnRequ
   const settings = useSettingsStore.getState().settings;
   const ids = options.documentIds ?? (options.sourceId ? [options.sourceId] : []);
   const documents = await Promise.all(ids.map((id) => getDocument(id)));
-  const path = await resolveAiPath("prompt");
-  const configured = getActiveCloudConfig();
+  const configured = getActiveConversationCloudConfig();
+  const path = configured && isSubscriptionProvider(configured.provider) && !settings.ai.strictLocalOnly ? "cloud" : await resolveAiPath("prompt");
   const provider = path === "ondevice" ? "ondevice" : configured?.provider ?? "ondevice";
   const configuredContextTokens = path === "ondevice" ? 4096 : configured?.contextWindowTokens;
   let sourceContent = options.sourceContent;
@@ -53,18 +54,18 @@ export async function runConfiguredAssistantTurn(options: Omit<AssistantTurnRequ
     memoryEnabled: settings.ai.memoryEnabled, strictLocalOnly: settings.ai.strictLocalOnly,
     documentsForPrivacyCheck: documents,
     sourceType: documents[0]?.fileType === "youtube" || documents[0]?.fileType === "video" ? "video" : options.sourceType,
-    chatExecutor: path === "ondevice" || path === "none" ? async ({ messages, context, maxTokens }) => {
+    chatExecutor: path === "ondevice" || path === "none" ? async ({ messages, context, maxTokens, signal, onChunk }) => {
       const systemInstruction = messages.filter((message) => message.role === "system").map((message) => String(message.content)).join("\n\n");
       const text = [context.content, ...messages.filter((message) => message.role !== "system").map((message) => `${message.role}: ${String(message.content)}`)].filter(Boolean).join("\n\n");
       const task = {
         id: "assistant-conversation", taskType: "prompt" as const, modelClass: "full" as const,
         systemInstruction, buildInput: (input: string) => ({ text: input }), outputKind: "text" as const,
-        maxOutputTokens: maxTokens ?? 1200, timeoutMs: 60000, streaming: false, requirement: "prompt" as const,
+        maxOutputTokens: maxTokens ?? 1200, timeoutMs: 60000, streaming: Boolean(onChunk), requirement: "prompt" as const,
       };
-      const run = await runTask(task, text, { signal: options.signal, kind: "ondevice" });
+      const run = await runTask(task, text, { signal: signal ?? options.signal, onChunk, kind: "ondevice" });
       return { content: String(run.output ?? run.text) };
     } : undefined,
-    libraryExecutor: options.scope === "library" || (options.scope === "document" && ids.length > 0) ? async ({ rewrittenQuery, history, contextPassage, contextBudgetTokens, k }) => {
+    libraryExecutor: options.scope === "library" || (options.scope === "document" && ids.length > 0) ? async ({ rewrittenQuery, history, contextPassage, contextBudgetTokens, k, signal, onProgress, onAnswerPreview }) => {
       const [{ askLibrary }, { resolveLibraryRagComposition }, { resolveEmbeddingConfigForRag }] = await Promise.all([
         import("../tasks/definitions/libraryTask"), import("../resolveLibraryRag"), import("../../../components/assistant/ragConfig"),
       ]);
@@ -72,7 +73,7 @@ export async function runConfiguredAssistantTurn(options: Omit<AssistantTurnRequ
       return askLibrary({ query: rewrittenQuery, history, contextPassage, contextBudgetTokens, k, composition, config,
         provider: path === "cloud" && configured ? new PinnedCloudProvider(configured) : undefined,
         kind: path === "ondevice" ? "ondevice" : undefined,
-        filters: ids.length ? { documentIds: ids } : undefined, signal: options.signal,
+        filters: ids.length ? { documentIds: ids } : undefined, signal: signal ?? options.signal, onProgress, onAnswerPreview,
         evidenceScope: options.scope === "document" ? "document" : "library" });
     } : undefined,
   });

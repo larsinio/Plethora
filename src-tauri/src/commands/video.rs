@@ -297,17 +297,51 @@ pub async fn generate_video_transcript(
 
     emit_status("processing", None);
 
-    let model_manager = ModelManager::new(&app_handle)
-        .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
+    let is_whistle = model_id == "cactus-whistle" || model_id.starts_with("whistle-stt:");
 
-    if !model_manager.is_model_installed(&model_id) {
-        let msg = format!(
-            "Model '{}' is not installed. Download it in Settings > Audio Transcription.",
-            model_id
+    let model_path = if is_whistle {
+        if !crate::models::hf::manager::is_whistle_installed(repo.pool()).await {
+            let msg = "Cactus Whistle (Needle) is not installed. Download it in Settings > Audio Transcription.".to_string();
+            emit_status("failed", Some(msg.clone()));
+            return Err(msg);
+        }
+        let hf_model_id = crate::models::hf::manager::model_id_for(
+            crate::models::hf::adapters::HfRuntime::WhistleStt,
+            crate::models::hf::manager::WHISTLE_REPO_ID,
+            crate::models::hf::manager::WHISTLE_REVISION,
         );
-        emit_status("failed", Some(msg.clone()));
-        return Err(msg);
-    }
+        let Some((install_dir, contract)) =
+            crate::models::hf::manager::resolve_installed_whistle(repo.pool(), &hf_model_id).await
+        else {
+            let msg = "Cactus Whistle install metadata is missing.".to_string();
+            emit_status("failed", Some(msg.clone()));
+            return Err(msg);
+        };
+        match contract {
+            crate::models::hf::adapters::RunContract::Whistle { model_file } => {
+                install_dir.join(model_file)
+            }
+            _ => {
+                let msg = "Invalid Cactus Whistle run contract.".to_string();
+                emit_status("failed", Some(msg.clone()));
+                return Err(msg);
+            }
+        }
+    } else {
+        let model_manager = ModelManager::new(&app_handle)
+            .map_err(|e| format!("Failed to initialize model manager: {}", e))?;
+
+        if !model_manager.is_model_installed(&model_id) {
+            let msg = format!(
+                "Model '{}' is not installed. Download it in Settings > Audio Transcription.",
+                model_id
+            );
+            emit_status("failed", Some(msg.clone()));
+            return Err(msg);
+        }
+
+        model_manager.get_model_path(&model_id)
+    };
 
     let input_path = std::path::Path::new(&file_path);
     if !input_path.exists() {
@@ -330,13 +364,12 @@ pub async fn generate_video_transcript(
             .map_err(|e| format!("Failed to prepare audio: {}", e))?;
         wav_path = Some(prepared.clone());
 
-        let model_path = model_manager.get_model_path(&model_id);
-
-        // Route to the right engine based on the model family. Sherpa-onnx models
-        // (parakeet-*, sense-voice-*) run via the sherpa-onnx sidecar; everything
-        // else is a Whisper (ggml) model. Mirrors the audiobook/podcast/auto-queue
-        // paths — without this, selecting a Parakeet model feeds an ONNX file to
-        // whisper.cpp and fails with "invalid model data (bad magic)".
+        // Route to the right engine based on the model family. Cactus Whistle
+        // runs via the Needle sidecar; Sherpa-onnx models (parakeet-*,
+        // sense-voice-*) run via the sherpa-onnx sidecar; everything else is
+        // a Whisper (ggml) model. Mirrors the audiobook/podcast/auto-queue
+        // paths — without this, selecting Cactus Whistle fails the Whisper
+        // ModelManager check or feeds a .cact file to whisper.cpp.
         let on_segment = move |seg: crate::transcription::engine::TranscriptSegment| {
             let text = seg.text.trim().to_string();
             if text.is_empty() {
@@ -355,7 +388,11 @@ pub async fn generate_video_transcript(
             let _ = app_for_cb.emit("video-transcription://segment", segment);
         };
 
-        if model_id.starts_with("sense-voice-") {
+        if is_whistle {
+            engine
+                .transcribe_whistle(&prepared, &model_path, &language, on_segment, None)
+                .await
+        } else if model_id.starts_with("sense-voice-") {
             engine
                 .transcribe_sensevoice(&prepared, &model_path, &language, on_segment, None)
                 .await
@@ -817,152 +854,4 @@ pub async fn get_video_extract_lifecycle(
     repo.export_video_extract_lifecycle(document_ids.as_deref())
         .await
         .map_err(|e| e.to_string())
-}
-
-/// YouTube runtime health status
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct YouTubeRuntimeHealth {
-    pub ytdlp_installed: bool,
-    pub ytdlp_path: Option<String>,
-    pub ytdlp_version: Option<String>,
-    pub ytdlp_age_days: Option<i64>,
-    pub ytdlp_outdated: bool,
-    pub js_engine_available: bool,
-    pub js_engine_name: Option<String>,
-    pub custom_cookies_configured: bool,
-    pub custom_cookies_path: Option<String>,
-    pub status: String,
-    pub message: Option<String>,
-}
-
-/// Helper function to detect available JS engines for yt-dlp
-pub fn detect_js_engine() -> (bool, Option<String>) {
-    let engines = ["node", "deno", "bun", "quickjs"];
-    for engine in &engines {
-        if let Ok(output) = std::process::Command::new(engine).arg("--version").output() {
-            if output.status.success() {
-                let ver = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                return (true, Some(format!("{} ({})", engine, ver)));
-            }
-        }
-    }
-    (false, None)
-}
-
-/// Helper function to compute yt-dlp age from its version string (YYYY.MM.DD)
-pub fn compute_ytdlp_age_days(version: &str) -> Option<i64> {
-    let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() >= 3 {
-        let date_str = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
-        if let Ok(release_date) = chrono::NaiveDate::parse_from_str(&date_str, "%Y.%m.%d") {
-            let today = chrono::Utc::now().date_naive();
-            return Some((today - release_date).num_days());
-        }
-    }
-    None
-}
-
-/// Tauri command: Check YouTube runtime health (yt-dlp version/age, JS engine availability)
-#[tauri::command]
-pub async fn check_youtube_runtime_health() -> Result<YouTubeRuntimeHealth, String> {
-    tokio::task::spawn_blocking(move || {
-        let ytdlp_installed = crate::youtube::check_ytdlp_installed().unwrap_or(false)
-            || crate::youtube::check_ytdlp_in_app_dir().unwrap_or(false);
-
-        let ytdlp_path = if ytdlp_installed {
-            crate::youtube::get_ytdlp_binary_path()
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-        } else {
-            None
-        };
-
-        let ytdlp_version = if ytdlp_installed {
-            crate::youtube::get_ytdlp_version().ok()
-        } else {
-            None
-        };
-
-        let ytdlp_age_days = ytdlp_version.as_deref().and_then(compute_ytdlp_age_days);
-        // YouTube changes extractors frequently; versions older than 90 days are considered outdated
-        let ytdlp_outdated = ytdlp_age_days.map(|d| d > 90).unwrap_or(false);
-
-        let (js_engine_available, js_engine_name) = detect_js_engine();
-
-        let custom_cookies = crate::youtube::get_custom_cookies_path();
-        let custom_cookies_configured = custom_cookies.is_some();
-        let custom_cookies_path = custom_cookies.map(|p| p.to_string_lossy().to_string());
-
-        let (status, message) = if !ytdlp_installed {
-            (
-                "error".to_string(),
-                Some("yt-dlp is not installed or not found in PATH".to_string()),
-            )
-        } else if ytdlp_outdated && !js_engine_available {
-            (
-                "warning".to_string(),
-                Some("yt-dlp is outdated (>90 days old) and no JS engine (Node, Deno, Bun, QuickJS) was found".to_string()),
-            )
-        } else if ytdlp_outdated {
-            (
-                "warning".to_string(),
-                Some(format!(
-                    "yt-dlp is {} days old; consider updating to prevent YouTube signature extraction errors",
-                    ytdlp_age_days.unwrap_or(90)
-                )),
-            )
-        } else if !js_engine_available {
-            (
-                "warning".to_string(),
-                Some("No JS engine (Node, Deno, Bun, QuickJS) detected; complex YouTube video signatures may fail".to_string()),
-            )
-        } else {
-            (
-                "ok".to_string(),
-                Some("YouTube runtime is healthy".to_string()),
-            )
-        };
-
-        Ok(YouTubeRuntimeHealth {
-            ytdlp_installed,
-            ytdlp_path,
-            ytdlp_version,
-            ytdlp_age_days,
-            ytdlp_outdated,
-            js_engine_available,
-            js_engine_name,
-            custom_cookies_configured,
-            custom_cookies_path,
-            status,
-            message,
-        })
-    })
-    .await
-    .map_err(|e| format!("Health check task join error: {}", e))?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_compute_ytdlp_age_days() {
-        assert!(compute_ytdlp_age_days("invalid").is_none());
-        assert!(compute_ytdlp_age_days("2020.01.01").is_some());
-        let age = compute_ytdlp_age_days("2020.01.01").unwrap();
-        assert!(age > 365 * 2);
-
-        let today = chrono::Utc::now().date_naive();
-        let today_str = format!("{}.{:02}.{:02}", today.year(), today.month(), today.day());
-        use chrono::Datelike;
-        let today_age = compute_ytdlp_age_days(&today_str);
-        assert_eq!(today_age, Some(0));
-    }
-
-    #[tokio::test]
-    async fn test_check_youtube_runtime_health() {
-        let health = check_youtube_runtime_health().await.unwrap();
-        // Should succeed and return health record with status
-        assert!(health.status == "ok" || health.status == "warning" || health.status == "error");
-    }
 }

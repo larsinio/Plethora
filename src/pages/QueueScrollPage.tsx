@@ -1,3 +1,6 @@
+import { useSessionCheckpoint } from "../lib/learning-runtime/useSessionSurface";
+import { guidedSessionController, useGuidedSessionClock } from "../lib/learning-runtime/guidedSessionController";
+import { isSessionMediaFile } from "../lib/learning-runtime/sessionSurfaces";
 import { getQueueOrderingMode } from "../stores/queueOrderingSettings";
 import { compareManualQueueOrder, resolveQueueItemDisplaySlider, type ManualQueueOrderKey } from "../utils/queueManualOrder";
 import { freezeAssistantSource } from "../lib/ai/assistant/sourceEnvelope";
@@ -6,10 +9,13 @@ import { useRegisterMobileAssistant, useMobileAssistantController } from "../com
 import type { VideoViewerContext } from "../lib/ai/assistant/scopes";
 import { SELECTION_ASK_EVENT, type SelectionAskEventDetail } from "../utils/selectionAskHandoff";
 import { emitInteractionFeedback, createFeedbackInteractionId } from "../lib/feedback/orchestrator";
-import { useContext, useEffect, useState, useRef, useCallback, useMemo } from "react";
+import { playDocumentRatedSound } from "../utils/soundService";
+import { useContext, useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "../lib/i18n";
+import { dispatchLanguageHostAction } from "../lib/languageHost";
+import { queueVideoExtractTutorRequest } from "../lib/languageHost/queue";
 import { useTabsStore, type TabPane } from "../stores/tabsStore";
 import {
   ArrowsClockwise,
@@ -37,6 +43,7 @@ import { useCollectionStore } from "../stores/collectionStore";
 import type { QueueItem } from "../types/queue";
 import { useDocumentStore } from "../stores/documentStore";
 import { defaultSettings, useSettingsStore } from "../stores/settingsStore";
+import { useLanguageProfileStore } from "../stores/languageProfileStore";
 import { DocumentViewer } from "../components/viewer/DocumentViewerWrapper";
 import { AudiobookViewer } from "../components/viewer/AudiobookViewer";
 import { GLOBAL_AUDIO_PLAYBACK_ENABLED } from "../services/audio/audioPlaybackRollout";
@@ -49,6 +56,22 @@ import {
   reconcileItemRating,
   type SessionState,
 } from "../lib/sessionTransition";
+import { useReaderStopSession } from "../lib/readingContinuation/useReaderStopSession";
+import {
+  commitReadingForegroundActivation,
+  getReadingStopContext,
+  listRecentReadingReceipts,
+  previewReadingOffers,
+  submitReadingStopCommand,
+  type ReadingForegroundProposal,
+} from "../lib/readingContinuation/commands";
+import { readerCalendar } from "../lib/readingContinuation/hostCalendar";
+import type { OfferLane } from "../lib/readingContinuation/projection";
+import {
+  buildScrollReadingScope,
+  nextEligibleReadingSlot,
+} from "./queueScrollReadingStop";
+import type { ReadingStopActionsProps } from "../components/viewer/ReadingStopActions";
 import { rateDocumentEngaging, getSmartStartPosition } from "../api/algorithm";
 import { getDueItems, getLearningItem, type LearningItem } from "../api/learning-items";
 import { normalizeLearningItem } from "../api/normalizeLearningItem";
@@ -88,13 +111,27 @@ import { FlashcardStudioModal } from "../components/review/FlashcardStudioModal"
 import { LearningCardsList } from "../components/learning/LearningCardsList";
 import { submitReview } from "../api/review";
 import {
+  canonicalLearningItemId,
+  filterStaleDueLearningItems,
+  getReviewSyncRevision,
+  reconcileScheduledReview,
+  subscribeReviewSync,
+} from "../lib/reviewSync";
+import {
   clampCompositionToAvailability,
   composeSession,
   type ComposedSession,
   type CompositionTargets,
 } from "./queueScrollBudget";
 import { DEFAULT_COMBINED_SORT_CONFIG, orderScrollItemsByCombinedCriterion, selectByQuotaInOrder } from "../utils/queueScrollOrder";
-import { gateScrollItemsByComposition, gateScrollItemsByType, resolveMissingExtractContent, resolveMissingQueueCards } from "./queueScrollItemTypes";
+import {
+  endOfUtcDayMs,
+  gateScrollItemsByComposition,
+  gateScrollItemsByType,
+  isRescheduledPastToday,
+  resolveMissingExtractContent,
+  resolveMissingQueueCards,
+} from "./queueScrollItemTypes";
 import { orderFeedPriorities } from "./queueScrollExternalPriority";
 import {
   FLASHCARD_REVEAL_EVENT,
@@ -128,16 +165,19 @@ import { RelevanceIndicator } from "../components/media/RelevanceIndicator";
 import { ItemDetailsPopover, type ItemDetailsTarget } from "../components/common/ItemDetailsPopover";
 import type { TaggedItemSummary } from "../api/tags";
 import { useUndoableOperations } from "../api/undoable";
-import { AssistantPanel, type AssistantContext, type AssistantPosition, READER_MIN_WIDTH } from "../components/assistant/AssistantPanel";
+import { AssistantPanel, type AssistantContext, type AssistantPosition, ASSISTANT_MIN_WIDTH, READER_MIN_WIDTH } from "../components/assistant/AssistantPanel";
 import { AskSheet, type AskSheetRequest } from "../components/assistant/AskSheet";
 import { useToast } from "../components/common/Toast";
 import { useMobileShell } from "../hooks/useMobileShell";
+import { usePresentation } from "../contexts/PresentationContext";
 import { RSSQueueSettingsModal } from "../components/settings/RSSQueueSettings";
 import { createDocument, updateDocumentContent, updateDocumentPriority, dismissDocument, getDocument, extractDocumentText } from "../api/documents";
 import { trimToTokenWindow } from "../utils/tokenizer";
 import { fetchYouTubeTranscript } from "../api/youtube";
+import { buildDOMSectionInput, extractSpeechSectionsFromDOM } from "../utils/ttsTextExtraction";
+import type { SpeechSectionInput } from "../utils/readerSpeechIndex";
 import { ReaderTTSControls } from "../components/common/ReaderTTSControls";
-import { usePaneId, useIsActiveTab } from "../components/common/Tabs/TabContent";
+import { usePaneId, useIsActiveTab, useTabId } from "../components/common/Tabs/TabContent";
 import { useQueueTimeTracker, type QueueTimedTarget } from "../hooks/useQueueTimeTracker";
 import { DocumentViewer as DocumentViewerTab } from "../components/tabs/TabRegistry";
 import { ScrollQueueSettings } from "../components/queue/ScrollQueueSettings";
@@ -165,9 +205,11 @@ import { chatWithLLM, type LLMMessage } from "../api/llm";
 import { getAIConfig, type AIConfig } from "../api/ai";
 import { useLLMProvidersStore } from "../stores/llmProvidersStore";
 import {
-  resolvePdfAssistantContext,
+  resolvePdfContextForPrompt,
+  type ResolveAssistantPromptOptions,
   resolveGenericAssistantContext,
-  type ResolvedAssistantContext
+  type ResolvedAssistantContext,
+  type PdfTextWindow,
 } from "../utils/assistantContext";
 import {
   hasActiveTextSelection,
@@ -563,6 +605,8 @@ export function QueueScrollPage() {
     settings: s.settings,
     updateSettingsCategory: s.updateSettingsCategory,
   })));
+  const queueLanguageLearningEnabled = useSettingsStore((s) => s.settings.languageLearning.enabled);
+  const queueActiveLanguageProfile = useLanguageProfileStore((s) => s.activeProfile);
   const paneId = usePaneId();
 
   const isActiveTab = useIsActiveTab();
@@ -598,6 +642,23 @@ export function QueueScrollPage() {
     },
     [updateTab]
   );
+
+  // Prune rated/dismissed items from persisted `customQueueItems` so reopening
+  // the app or switching back to Scroll Mode does not replay completed items.
+  const pruneCustomQueueItem = useCallback(
+    (matchesItem: (item: QueueItem) => boolean) => {
+      if (!activeTabId) return;
+      const currentCustomItems = useTabsStore
+        .getState()
+        .tabs.find((t) => t.id === activeTabId)?.data?.customQueueItems as QueueItem[] | undefined;
+      if (!Array.isArray(currentCustomItems) || currentCustomItems.length === 0) return;
+      const filtered = currentCustomItems.filter((item) => !matchesItem(item));
+      if (filtered.length !== currentCustomItems.length) {
+        patchTabData(activeTabId, { customQueueItems: filtered });
+      }
+    },
+    [activeTabId, patchTabData]
+  );
   const toast = useToast();
 
   // Derive ONLY the queue-related fields the builders/persisters read from the
@@ -608,15 +669,18 @@ export function QueueScrollPage() {
   // is written once into tab data at creation and only `currentIndex`/
   // `renderedIndex` are patched on navigation, those field references stay
   // stable across navigation and the builders do NOT re-run on every step.
+  const sessionTabId = useTabId();
   const activeTabQueueData = useMemo(() => {
-    const activeTab = tabs.find((tab) => tab.id === activeTabId);
+    const activeTab = tabs.find((tab) => tab.id === (sessionTabId ?? activeTabId));
     return {
+      guidedStageKey: activeTab?.data?.guidedStageKey as string | undefined,
+      guidedStageKind: activeTab?.data?.guidedStageKind as string | undefined,
       customQueueItems: activeTab?.data?.customQueueItems as QueueItem[] | undefined,
       queueScrollMode: activeTab?.data?.queueScrollMode as "queue-list" | "optimal" | undefined,
       itemTypes: (activeTab?.data?.itemTypes as SessionItemTypes | undefined) ?? DEFAULT_ITEM_TYPES,
       persistedCurrentIndex: activeTab?.data?.currentIndex as number | undefined,
     };
-  }, [tabs, activeTabId]);
+  }, [tabs, activeTabId, sessionTabId]);
 
   const contextWindowTokens = settings.ai.maxTokens;
   const aiModel = settings.ai.model;
@@ -772,7 +836,10 @@ export function QueueScrollPage() {
   // importPodcastEpisodeAsDocument (idempotent — returns existing doc if any).
   const [podcastDocIds, setPodcastDocIds] = useState<Record<string, string>>({});
   const [isRating, setIsRating] = useState(false);
+  const guidedRating = useRef<Promise<void> | null>(null);
+  useSessionCheckpoint(async () => { await guidedRating.current; });
   const [isLoadingData, setIsLoadingData] = useState(true);
+  const [builtGuidedStage, setBuiltGuidedStage] = useState<string>();
   const [ratedDocumentIds, setRatedDocumentIds] = useState<Set<string>>(new Set());
   // Non-due extract content resolved for this tab session. The queue-list
   // rebuild re-derives from static tab data on every rating; this cache keeps
@@ -860,6 +927,8 @@ export function QueueScrollPage() {
     });
   }, [mobileShell, mobileAssistant]);
   const isMobile = mobileShell;
+  const { viewportWidth } = usePresentation();
+  const canFitAssistant = viewportWidth >= READER_MIN_WIDTH + ASSISTANT_MIN_WIDTH;
   const [rssSelectedText, setRssSelectedText] = useState("");
   const lastRssSelectionRef = useRef("");
   const activeRssSelection = rssSelectedText || lastRssSelectionRef.current;
@@ -924,6 +993,7 @@ export function QueueScrollPage() {
   const lastScrollTime = useRef(0);
   const scrollCooldown = 500; // ms between scroll actions
   const containerRef = useRef<HTMLDivElement>(null);
+  const [mobileExtractRatingFooter, setMobileExtractRatingFooter] = useState<HTMLDivElement | null>(null);
   const rssContentRef = useRef<HTMLDivElement>(null);
   // Tracks whether the current flashcard's answer is revealed, so the global
   // 1-4 rating keys follow the card's own "reveal before rating" rule.
@@ -1066,10 +1136,19 @@ export function QueueScrollPage() {
     };
   }, []);
 
-  const handleExtractUpdate = useCallback((extractId: string, updates: { content: string; notes?: string }) => {
+  const handleExtractUpdate = useCallback((extractId: string, updates: { content: string; html_content?: string; notes?: string }) => {
     setScrollItems(prev => prev.map((item) => (
       item.type === "extract" && item.extract?.id === extractId
-        ? { ...item, extract: { ...item.extract, content: updates.content, notes: updates.notes, date_modified: new Date().toISOString() } }
+        ? {
+            ...item,
+            extract: {
+              ...item.extract,
+              content: updates.content,
+              ...(updates.html_content !== undefined ? { html_content: updates.html_content } : {}),
+              notes: updates.notes,
+              date_modified: new Date().toISOString(),
+            },
+          }
         : item
     )));
   }, []);
@@ -1185,11 +1264,13 @@ export function QueueScrollPage() {
           await loadQueue();
         }
 
-        const [dueItems, extracts] = await Promise.all([
+        const syncRevisionAtStart = getReviewSyncRevision();
+        const [rawDueItems, extracts] = await Promise.all([
           getDueItems(strictCollectionId),
           getDueExtracts(strictCollectionId),
         ]);
         if (cancelled) return;
+        const dueItems = filterStaleDueLearningItems(rawDueItems, syncRevisionAtStart);
         setDueFlashcards(dueItems.map(normalizeLearningItem).filter((item): item is LearningItem => item !== null && !item.is_suspended));
         setDueExtracts(extracts);
       } catch (error) {
@@ -1510,9 +1591,43 @@ export function QueueScrollPage() {
       .sort((a, b) => compareManualQueueOrder(a.key, b.key))
       .map(({ item }) => item);
 
+    const loadPodcastItems = async (): Promise<ScrollItem[]> => {
+      const podcastSettings = settings.podcastQueue ?? defaultSettings.podcastQueue;
+      if (podcastSettings.includeInQueue) {
+        try {
+          const episodes = await getEpisodeQueue();
+          // Filter to unplayed if unreadOnly is enabled
+          const filteredEpisodes = podcastSettings.unreadOnly
+            ? episodes.filter((ep) => !ep.played)
+            : [...episodes];
+          filteredEpisodes.sort((a, b) => (externalPriorities[`podcast-episode:${b.id}`] ?? 50) - (externalPriorities[`podcast-episode:${a.id}`] ?? 50));
+
+          // Limit to maxItemsPerSession
+          const limitedEpisodes = podcastSettings.maxItemsPerSession > 0
+            ? filteredEpisodes.slice(0, podcastSettings.maxItemsPerSession)
+            : filteredEpisodes;
+
+          return limitedEpisodes.map((ep) => ({
+            id: `podcast-${ep.id}`,
+            type: "podcast" as const,
+            documentTitle: ep.title,
+            podcastEpisode: ep,
+            category: "podcast",
+            estimatedTime: ep.duration ? Math.ceil(ep.duration / 60) : 30,
+            engagementScore: 5 + getStableRandom(ep.id, 5) * 2,
+          }));
+        } catch (error) {
+          console.warn("[QueueScroll] Failed to load podcast episodes for queue:", error);
+        }
+      }
+
+      return [];
+    };
+
     const buildScrollItems = async () => {
       const customQueueItems = activeTabQueueData.customQueueItems;
       const queueScrollMode = activeTabQueueData.queueScrollMode;
+      const guidedStageKey = activeTabQueueData.guidedStageKey;
 
       if (queueScrollMode === "queue-list" || (customQueueItems && customQueueItems.length > 0)) {
         const sourceQueueItems = customQueueItems ?? (strictManual ? allQueueItems : documentQueueItems);
@@ -1536,10 +1651,12 @@ export function QueueScrollPage() {
         if (cancelled) return;
         if (resolvedCards.failures.length > 0) toast.error(t("queueScroll.cardsUnavailable"));
 
+        const isFromCustomSnapshot = Boolean(customQueueItems && customQueueItems.length > 0);
+        const endOfTodayMs = endOfUtcDayMs();
         const sequentialItems: ScrollItem[] = sourceQueueItems
           .map((item) => {
             const sourceDocument = documentsMap.get(item.documentId);
-            if (strictManual && (sourceDocument?.isArchived || sourceDocument?.isDismissed)) return null;
+            if ((strictManual || guidedStageKey) && (sourceDocument?.isArchived || sourceDocument?.isDismissed)) return null;
             if (item.itemType === "extract") {
               // Skip extracts already reviewed/dismissed this session — without
               // this, the rebuild re-inserts them (customQueueItems is static).
@@ -1550,6 +1667,12 @@ export function QueueScrollPage() {
               // Omit extracts whose content cannot be resolved (e.g. deleted)
               // rather than rendering a blank or truncated card.
               if (!extractObj) return null;
+              if (
+                isFromCustomSnapshot &&
+                isRescheduledPastToday(extractObj.next_review_date, item.dueDate, endOfTodayMs)
+              ) {
+                return null;
+              }
               const doc = documentsMap.get(item.documentId);
               return {
                 id: item.id.startsWith("extract-") ? item.id : `extract-${extractId}`,
@@ -1581,6 +1704,12 @@ export function QueueScrollPage() {
                 resolvedCards.cards.get(cardId) ??
                 resolvedCards.cards.get(rawCardId);
               if (!cardObj || cardObj.is_suspended) return null;
+              if (
+                isFromCustomSnapshot &&
+                isRescheduledPastToday(cardObj.due_date, item.dueDate, endOfTodayMs)
+              ) {
+                return null;
+              }
               const canonicalCard = cardObj.id.startsWith("flashcard-")
                 ? { ...cardObj, id: cardObj.id.replace(/^flashcard-/, "") }
                 : cardObj;
@@ -1645,6 +1774,12 @@ export function QueueScrollPage() {
             if (item.documentId && ratedDocumentIds.has(item.documentId)) return null;
             const doc = documentsMap.get(item.documentId);
             if (doc?.isArchived || doc?.isDismissed) return null;
+            if (
+              isFromCustomSnapshot &&
+              isRescheduledPastToday(doc?.nextReadingDate, item.dueDate, endOfTodayMs)
+            ) {
+              return null;
+            }
             return {
               id: item.id,
               type: "document" as const,
@@ -1667,6 +1802,38 @@ export function QueueScrollPage() {
           sequentialItems,
           activeTabQueueData.itemTypes,
         );
+
+        if (guidedStageKey) {
+          const kind = activeTabQueueData.guidedStageKind;
+          const podcasts = kind === "media" || kind === "mixed" || kind === "incremental" ? await loadPodcastItems() : [];
+          const rssSettings = settings.rssQueue ?? defaultSettings.rssQueue;
+          let rss: ScrollItem[] = [];
+          if (kind !== "media" && rssSettings.includeInQueue) {
+            const source = await (rssSettings.unreadOnly
+              ? getUnreadItemsAuto()
+              : getSubscribedFeedsAuto().then(feeds => feeds.flatMap(feed => feed.items.map(item => ({ feed, item })))))
+              .catch(() => []);
+            const maxAgeMs = rssSettings.maxItemAgeDays * 86_400_000;
+            rss = source.filter(({ feed, item }) =>
+              !rssSettings.excludedFeedIds.includes(feed.id) &&
+              (!rssSettings.includedFeedIds.length || rssSettings.includedFeedIds.includes(feed.id)) &&
+              (!maxAgeMs || !(Date.now() - Date.parse(item.pubDate) > maxAgeMs)) &&
+              !readRssItemIds.has(item.id))
+              .sort((a, b) => (externalPriorities[`rss-article:${b.item.id}`] ?? 50) -
+                (externalPriorities[`rss-article:${a.item.id}`] ?? 50) ||
+                (rssSettings.preferRecent ? Date.parse(b.item.pubDate) - Date.parse(a.item.pubDate) : 0))
+              .slice(0, rssSettings.maxItemsPerSession || source.length)
+              .map(({ feed, item }) => ({
+                id: `rss-${item.id}`, type: "rss", documentTitle: item.title, rssItem: item, rssFeed: feed,
+              }));
+          }
+          if (cancelled) return;
+          const items = dedupeById([...gatedSequentialItems, ...rss, ...podcasts]);
+          applySessionItems(strictManual ? orderManual(items) : items);
+          setCompositionReport(null);
+          setBuiltGuidedStage(guidedStageKey);
+          return;
+        }
 
         if (strictManual) {
           applySessionItems(orderManual(dedupeById(gatedSequentialItems)));
@@ -1837,6 +2004,67 @@ export function QueueScrollPage() {
         compositionTargets,
       );
 
+      let orderedDocItems = docItems;
+      let readingContinuationActive = false;
+      if (!strictManual && !customSubset) {
+        try {
+          const scopeDef = buildScrollReadingScope({
+            scope: {
+              collections: activeCollectionId ? [activeCollectionId] : null,
+            },
+            candidateDocuments: documents,
+          });
+          const runStorageKey = `plethora:reading-run:${scopeDef.scopeKey}`;
+          let runId = readingRunIdRef.current.get(scopeDef.scopeKey);
+          if (!runId && typeof sessionStorage !== "undefined") {
+            runId = sessionStorage.getItem(runStorageKey) ?? undefined;
+          }
+          if (!runId) {
+            runId = crypto.randomUUID();
+            if (typeof sessionStorage !== "undefined") {
+              sessionStorage.setItem(runStorageKey, runId);
+            }
+          }
+          readingRunIdRef.current.set(scopeDef.scopeKey, runId);
+          readingScopeRef.current = { ...scopeDef, run: runId };
+          const preview = await previewReadingOffers({
+            scope: scopeDef.scopeKey,
+            run: runId,
+            members: scopeDef.members,
+            seen: [...activatedReadingDocIdsRef.current],
+            failed: [...failedReadingDocIdsRef.current],
+            now: Date.now(),
+            limit: 10,
+          });
+          if (preview && !cancelled) {
+            readingContinuationActive = true;
+            readingOwnerRef.current = preview.owner;
+            for (const id of preview.seen) {
+              activatedReadingDocIdsRef.current.add(id);
+            }
+            preview.ids.forEach((id, idx) => {
+              const reason = preview.reasons[idx];
+              if (reason) offerReasonMapRef.current.set(id, reason);
+            });
+            const byId = new Map(docItems.map((item) => [item.documentId ?? item.id, item]));
+            const prioritizedIds = [
+              ...(preview.activeDocument ? [preview.activeDocument] : []),
+              ...preview.ids.filter((id) => id !== preview.activeDocument),
+            ];
+            const rfpDocs: ScrollItem[] = [];
+            for (const id of prioritizedIds) {
+              const found = byId.get(id);
+              if (found) rfpDocs.push(found);
+            }
+            if (rfpDocs.length > 0) {
+              orderedDocItems = rfpDocs;
+            }
+          }
+        } catch {
+          // Fall back to existing queue order if continuation preview is unavailable.
+        }
+      }
+
       const rssSettings = settings.rssQueue ?? defaultSettings.rssQueue;
       let rssItems: ScrollItem[] = [];
 
@@ -1905,6 +2133,18 @@ export function QueueScrollPage() {
           : filteredRssItems;
 
         // Score RSS items for relevance using classifiers + semantic preference
+        const classifierStoreState = useClassifiersStore.getState();
+        if (
+          typeof classifierStoreState.loadClassifiers === "function" &&
+          !classifierStoreState.hasLoaded &&
+          !classifierStoreState.isLoading
+        ) {
+          try {
+            await classifierStoreState.loadClassifiers();
+          } catch {
+            // Degrade gracefully when classifiers cannot be fetched.
+          }
+        }
         const classifiers = useClassifiersStore.getState().classifiers;
         const hasClassifiers = classifiers.length > 0;
 
@@ -1920,11 +2160,16 @@ export function QueueScrollPage() {
           // Base ranking still applies.
         }
 
+        const hasSemanticScores = Array.from(semanticScores.values()).some(
+          (entry) => entry.score != null && Number.isFinite(entry.score),
+        );
+        const hasRankingSignals = hasClassifiers || hasSemanticScores;
+
         rssItems = limitedRssItems.map(({ feed, item }) => {
           let relevanceScore: number | undefined;
           let engagementScore: number;
 
-          if (hasClassifiers) {
+          if (hasRankingSignals) {
             relevanceScore = scoreRssRelevance(
               {
                 itemTitle: item.title,
@@ -1968,9 +2213,9 @@ export function QueueScrollPage() {
 
         // Sort RSS items by relevance (highest first) — unless preferRecent is
         // enabled, in which case we keep the chronological order from above.
-        if (!rssSettings.preferRecent && hasClassifiers) {
+        if (!rssSettings.preferRecent && hasRankingSignals) {
           rssItems.sort((a, b) => (b.relevanceScore ?? 0.5) - (a.relevanceScore ?? 0.5));
-        } else if (rssSettings.preferRecent && hasClassifiers) {
+        } else if (rssSettings.preferRecent && hasRankingSignals) {
           // Within the chronological grouping, sort by relevance as tiebreaker
           rssItems.sort((a, b) => {
             const dateDiff = new Date(b.rssItem!.pubDate).getTime() - new Date(a.rssItem!.pubDate).getTime();
@@ -1981,35 +2226,7 @@ export function QueueScrollPage() {
         rssItems.sort((a, b) => (externalPriorities[`rss-article:${b.rssItem?.id}`] ?? 50) - (externalPriorities[`rss-article:${a.rssItem?.id}`] ?? 50));
       }
 
-      let podcastItems: ScrollItem[] = [];
-      const podcastSettings = settings.podcastQueue ?? defaultSettings.podcastQueue;
-      if (podcastSettings.includeInQueue) {
-        try {
-          const episodes = await getEpisodeQueue();
-          // Filter to unplayed if unreadOnly is enabled
-          const filteredEpisodes = podcastSettings.unreadOnly
-            ? episodes.filter((ep) => !ep.played)
-            : [...episodes];
-          filteredEpisodes.sort((a, b) => (externalPriorities[`podcast-episode:${b.id}`] ?? 50) - (externalPriorities[`podcast-episode:${a.id}`] ?? 50));
-
-          // Limit to maxItemsPerSession
-          const limitedEpisodes = podcastSettings.maxItemsPerSession > 0
-            ? filteredEpisodes.slice(0, podcastSettings.maxItemsPerSession)
-            : filteredEpisodes;
-
-          podcastItems = limitedEpisodes.map((ep) => ({
-            id: `podcast-${ep.id}`,
-            type: "podcast" as const,
-            documentTitle: ep.title,
-            podcastEpisode: ep,
-            category: "podcast",
-            estimatedTime: ep.duration ? Math.ceil(ep.duration / 60) : 30,
-            engagementScore: 5 + getStableRandom(ep.id, 5) * 2,
-          }));
-        } catch (error) {
-          console.warn("[QueueScroll] Failed to load podcast episodes for queue:", error);
-        }
-      }
+      const podcastItems = await loadPodcastItems();
 
       const extractItems: ScrollItem[] = gateScrollItemsByComposition(
         [
@@ -2033,7 +2250,7 @@ export function QueueScrollPage() {
       // documents availability alongside documents themselves. The shares are
       // passed unmodified — the composition is authoritative for this path.
       const targets = settings.scrollQueue.composition;
-      const nonReviewItems = [...docItems, ...rssItems, ...podcastItems];
+      const nonReviewItems = [...orderedDocItems, ...rssItems, ...podcastItems];
       const available = {
         documents: nonReviewItems.length,
         extracts: extractItems.length,
@@ -2101,7 +2318,9 @@ export function QueueScrollPage() {
         composedTotal > 0
           ? (composed.documents + composed.extracts) / composedTotal
           : 0.5;
-      const mixedItems = strictManual ? orderManual(composedItems) : orderScrollItemsByCombinedCriterion(
+      const mixedItems = (strictManual || readingContinuationActive)
+        ? (strictManual ? orderManual(composedItems) : composedItems)
+        : orderScrollItemsByCombinedCriterion(
         composedItems,
         {
           ...DEFAULT_COMBINED_SORT_CONFIG,
@@ -2126,10 +2345,25 @@ export function QueueScrollPage() {
     return () => {
       cancelled = true;
     };
-  }, [allQueueItems, strictManual, isLoadingData, needsExternalPriorities, externalPrioritiesLoaded, documentQueueItems, documentsMap, dueFlashcards, dueExtracts, externalPriorities, isRating, isNeuralMode, readRssItemIds, settings.scrollQueue, settings.rssQueue, settings.podcastQueue, activeTabQueueData.customQueueItems, activeTabQueueData.queueScrollMode, activeTabQueueData.itemTypes, ratedFlashcardIds, ratedExtractIds, ratedVideoExtractIds, ratedDocumentIds, customSubset, videoExtractQueueItems]);
+  }, [allQueueItems, strictManual, isLoadingData, needsExternalPriorities, externalPrioritiesLoaded, documentQueueItems, documentsMap, dueFlashcards, dueExtracts, externalPriorities, isRating, isNeuralMode, readRssItemIds, settings.scrollQueue, settings.rssQueue, settings.podcastQueue, activeTabQueueData.customQueueItems, activeTabQueueData.queueScrollMode, activeTabQueueData.itemTypes, activeTabQueueData.guidedStageKey, activeTabQueueData.guidedStageKind, ratedFlashcardIds, ratedExtractIds, ratedVideoExtractIds, ratedDocumentIds, customSubset, videoExtractQueueItems]);
 
   // Current item (for display during transition)
   const currentItem = scrollItems[currentIndex];
+  const isGuidedRunning = useGuidedSessionClock(state => state.phase === "running");
+  useEffect(() => {
+    if (!activeTabId || !activeTabQueueData.guidedStageKey || !isGuidedRunning) return;
+    const media = currentItem?.type === "podcast" || currentItem?.type === "video-extract" ||
+      isSessionMediaFile(currentItem?.documentId ? documentsMap.get(currentItem.documentId)?.fileType : undefined);
+    if (isLoadingData || builtGuidedStage !== activeTabQueueData.guidedStageKey) {
+      guidedSessionController.reportSurface(activeTabId, "waiting");
+    } else if (currentItem) {
+      guidedSessionController.reportSurface(activeTabId, media ? "media" : "reading", media ? currentItem.documentId ?? currentItem.podcastEpisode?.id ?? null : null);
+      guidedSessionController.recordQueuePosition(activeTabId, currentIndex);
+    } else if (guidedSessionController.ownsTab(activeTabId)) {
+      void guidedSessionController.end("exhausted");
+    }
+  }, [activeTabId, activeTabQueueData.guidedStageKey, builtGuidedStage, isGuidedRunning, isLoadingData, currentIndex, currentItem, documentsMap]);
+
 
   // Keep the flashcard-reveal gate glued to the card actually in view: reset
   // it as soon as a DIFFERENT flashcard becomes current, instead of waiting
@@ -2265,6 +2499,45 @@ export function QueueScrollPage() {
 
   // Rendered item tracks the active item identity (R06)
   const renderedItem = scrollItems[currentIndex];
+  const readingStopHost = useReaderStopSession(
+    renderedItem?.type === "document" ? renderedItem.documentId : undefined
+  );
+  const [readingDock, setReadingDock] = useState<HTMLDivElement | null>(null);
+  const [readingDockLift, setReadingDockLift] = useState(0);
+  const readingDockPosition = settings.scrollQueue.readingControlsPosition ?? "bottom";
+  useLayoutEffect(() => {
+    if (!readingDock || readingDockPosition !== "bottom" || isMobile || !isActiveTab) {
+      setReadingDockLift(0);
+      return;
+    }
+    const measure = () => {
+      const top = readingDock.getBoundingClientRect().top;
+      setReadingDockLift(Math.max(0, Math.ceil(window.innerHeight - top)));
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(readingDock);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [readingDock, readingDockPosition, isMobile, isActiveTab]);
+  const allowsNumericReadingRating = currentItem?.type !== "document" || readingStopHost.legacyAllowed;
+
+  const rss = renderedItem?.rssItem;
+  const rssSource = showFullContent ? fullContentMap.get(rss?.id ?? "") || rss?.fullContent
+    : rss?.content || rss?.description;
+  const rssHtml = useMemo(() => sanitizeHtml(showFullContent ? cleanArticleHtml(rssSource || "") : rssSource || ""),
+    [rssSource, showFullContent]);
+  const [rssSpeechRoot, setRssSpeechRoot] = useState<HTMLDivElement | null>(null);
+  const [rssSpeechSections, setRssSpeechSections] = useState<SpeechSectionInput[]>([]);
+  useEffect(() => {
+    const sections = extractSpeechSectionsFromDOM(rssSpeechRoot)
+      .map((section) => buildDOMSectionInput(section, "rss"));
+    setRssSpeechSections(sections);
+  }, [rssSpeechRoot, rssHtml]);
+
   const queueItemConversationKey = useMemo(
     () => getQueueItemConversationKey(renderedItem ?? currentItem),
     [renderedItem, currentItem]
@@ -2656,6 +2929,11 @@ export function QueueScrollPage() {
   }, [addTab, paneId, toast, t]);
 
   const [selection, setSelection] = useState("");
+  const readerClearSelectionRef = useRef<() => void>(null);
+  const clearAssistantSelection = useCallback(() => {
+    readerClearSelectionRef.current?.();
+    setSelection("");
+  }, []);
   const [scrollState, setScrollState] = useState<{ pageNumber?: number; scrollPercent?: number }>({});
   const [debouncedScrollPercent, setDebouncedScrollPercent] = useState<number | undefined>(undefined);
 
@@ -2668,6 +2946,7 @@ export function QueueScrollPage() {
 
   const selectionRef = useRef(selection);
   const pdfContextTextRef = useRef(pdfContextText);
+  const pdfTextWindowRef = useRef<PdfTextWindow | undefined>(undefined);
   const pdfOcrContextTextRef = useRef(pdfOcrContextText);
   const scrollStateRef = useRef(scrollState);
   const documentsRef = useRef(documents);
@@ -2769,7 +3048,7 @@ export function QueueScrollPage() {
   }, [renderedItem?.id, currentItem?.id]);
 
   const resolveContextForPrompt = useCallback(
-    async (_prompt: string): Promise<ResolvedAssistantContext> => {
+    async (prompt: string, options?: ResolveAssistantPromptOptions): Promise<ResolvedAssistantContext> => {
       const maxTokens = contextWindowTokens && contextWindowTokens > 0 ? contextWindowTokens : 2000;
       const assistantItem = renderedItem ?? currentItem;
       const activeSelection = selectionRef.current;
@@ -2797,9 +3076,10 @@ export function QueueScrollPage() {
 
         if (doc?.fileType === "pdf") {
           const preferOcr = settings.documents.ocr.autoOCR || settings.documents.ocr.autoExtractOnLoad;
-          const resolution = await resolvePdfAssistantContext({
+          return resolvePdfContextForPrompt(prompt, {
             document: doc,
             liveWindowText: pdfContextTextRef.current,
+            liveWindow: pdfTextWindowRef.current,
             storedDocumentText: doc.content ?? documentContentRef.current,
             ocrText: pdfOcrContextTextRef.current,
             selection: activeSelection,
@@ -2812,24 +3092,7 @@ export function QueueScrollPage() {
                   return result.content;
                 }
               : undefined,
-          });
-
-          if (resolution.status !== "ready" || !resolution.content) {
-            return resolution;
-          }
-
-          try {
-            const trimmed = await trimToTokenWindow(resolution.content, maxTokens, aiModel, activeSelection);
-            return {
-              ...resolution,
-              content: trimmed,
-            };
-          } catch {
-            return {
-              ...resolution,
-              content: resolution.content.slice(0, maxTokens * 4),
-            };
-          }
+          }, maxTokens, aiModel, options);
         }
       }
 
@@ -2962,6 +3225,7 @@ export function QueueScrollPage() {
                 title: title || undefined,
               },
               resolveForPrompt: resolveContextForPrompt,
+              getPdfPageSource: () => pdfTextWindowRef.current?.source,
             });
           }
           return;
@@ -2984,6 +3248,7 @@ export function QueueScrollPage() {
               title: title || undefined,
             },
             resolveForPrompt: resolveContextForPrompt,
+            getPdfPageSource: () => pdfTextWindowRef.current?.source,
           });
         }
         return;
@@ -3126,6 +3391,7 @@ export function QueueScrollPage() {
 
   // Navigation functions
   const goToNext = useCallback(() => {
+    if (activeTabQueueData.guidedStageKey && (!activeTabId || !guidedSessionController.ownsTab(activeTabId) || !guidedSessionController.canInteract())) return;
     if (currentIndex < scrollItems.length - 1 && !isTransitioning && !isRating) {
       setIsTransitioning(true);
       const nextIndex = currentIndex + 1;
@@ -3136,9 +3402,215 @@ export function QueueScrollPage() {
         resetScrollToTop();
       }, 300);
     }
-  }, [currentIndex, scrollItems.length, isTransitioning, isRating, resetScrollToTop]);
+  }, [currentIndex, scrollItems.length, isTransitioning, isRating, resetScrollToTop, activeTabId, activeTabQueueData.guidedStageKey]);
+
+  const [recentReadingStop, setRecentReadingStop] = useState<{
+    request: string;
+    title: string;
+    undo: () => Promise<unknown>;
+  } | null>(null);
+  const [readingNoticeRequest, setReadingNoticeRequest] = useState<string | null>(null);
+  const [readingNoticeHovered, setReadingNoticeHovered] = useState(false);
+  const [readingNoticeFocused, setReadingNoticeFocused] = useState(false);
+  const seenReadingStops = useRef(new Set<string>());
+  const [undoingReadingStop, setUndoingReadingStop] = useState<string | null>(null);
+  const readingUndoPending = useRef(false);
+  const currentReadingHost = useRef({ active: isActiveTab, tab: activeTabId, item: renderedItem?.id });
+  currentReadingHost.current = { active: isActiveTab, tab: activeTabId, item: renderedItem?.id };
+  const readingRunIdRef = useRef(new Map<string, string>());
+  const readingScopeRef = useRef<{ scopeKey: string; members: string[]; run: string } | null>(null);
+  const readingOwnerRef = useRef<string | null>(null);
+  const activatedReadingDocIdsRef = useRef(new Set<string>());
+  const failedReadingDocIdsRef = useRef(new Set<string>());
+  const offerReasonMapRef = useRef(new Map<string, OfferLane>());
+  const pendingActivationRef = useRef<ReadingForegroundProposal | null>(null);
+  const [readingActivationError, setReadingActivationError] = useState<string | null>(null);
+  const [readingLoadError, setReadingLoadError] = useState<{ id: string; message: string } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listRecentReadingReceipts(5)
+      .then((receipts) => {
+        if (cancelled || !receipts || receipts.length === 0) return;
+        const latest = receipts[0];
+        setRecentReadingStop((previous) => {
+          if (previous) return previous;
+          return {
+            request: latest.requestId,
+            title: latest.documentTitle || latest.documentId,
+            undo: () => {
+              const cal = readerCalendar();
+              return submitReadingStopCommand({
+                version: 2,
+                owner: latest.owner,
+                document: latest.documentId,
+                generation: latest.generation,
+                request: crypto.randomUUID(),
+                now: cal.now,
+                zone: cal.zone,
+                expected: latest.heads,
+                mutation: { Undo: latest.requestId },
+              });
+            },
+          };
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isActiveTab || !readingNoticeRequest || readingNoticeHovered || readingNoticeFocused ||
+        undoingReadingStop === readingNoticeRequest) return;
+    const timer = window.setTimeout(() => {
+      setReadingNoticeRequest((previous) => previous === readingNoticeRequest ? null : previous);
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [isActiveTab, readingNoticeRequest, readingNoticeHovered, readingNoticeFocused, undoingReadingStop]);
+
+  function undoRecentReadingStop() {
+    if (readingUndoPending.current || !recentReadingStop) return;
+    const { request, undo } = recentReadingStop;
+    readingUndoPending.current = true;
+    setUndoingReadingStop(request);
+    void undo().then(
+      () => {
+        setRecentReadingStop((previous) => previous?.request === request ? null : previous);
+        setReadingNoticeRequest((previous) => previous === request ? null : previous);
+      },
+      () => toast.error(t("queueScroll.readingUndoFailed")),
+    ).finally(() => {
+      readingUndoPending.current = false;
+      setUndoingReadingStop(null);
+    });
+  }
+
+  const commitForegroundReadingSlot = useCallback(
+    async (source: { id: string; revision: string }) => {
+      if (strictManual || isNeuralMode || activeTabQueueData.customQueueItems?.length) return;
+      if (!isActiveTab || (typeof document !== "undefined" && document.visibilityState !== "visible")) return;
+      if (renderedItem?.type !== "document" || renderedItem.documentId !== source.id) return;
+      if (activatedReadingDocIdsRef.current.has(source.id)) return;
+      const scopeInfo = readingScopeRef.current;
+      if (!scopeInfo || !readingOwnerRef.current) return;
+
+      const existingPending = pendingActivationRef.current;
+      if (existingPending && existingPending.document === source.id) {
+        try {
+          await commitReadingForegroundActivation({
+            proposal: existingPending,
+            now: Date.now(),
+            readable: true,
+          });
+          pendingActivationRef.current = null;
+          setReadingActivationError(null);
+          activatedReadingDocIdsRef.current.add(source.id);
+        } catch {
+          setReadingActivationError("queueScroll.readingActivationFailed");
+        }
+        return;
+      }
+
+      try {
+        const preview = await previewReadingOffers({
+          scope: scopeInfo.scopeKey,
+          run: scopeInfo.run,
+          members: scopeInfo.members,
+          seen: [...activatedReadingDocIdsRef.current],
+          failed: [...failedReadingDocIdsRef.current],
+          now: Date.now(),
+          limit: 1,
+        });
+        if (!preview?.topCandidate) return;
+        if (
+          preview.topCandidate.document !== source.id ||
+          preview.topCandidate.contentRevision !== source.revision
+        ) {
+          return;
+        }
+        const proposal: ReadingForegroundProposal = {
+          owner: preview.owner,
+          scope: scopeInfo.scopeKey,
+          run: scopeInfo.run,
+          request: crypto.randomUUID(),
+          document: preview.topCandidate.document,
+          generation: preview.topCandidate.generation,
+          contentRevision: preview.topCandidate.contentRevision,
+          projectionRevision: preview.revision,
+          intentHeads: preview.topCandidate.intentHeads,
+          phase: preview.phase,
+          members: scopeInfo.members,
+          failed: [...failedReadingDocIdsRef.current],
+          repairs: [],
+        };
+        pendingActivationRef.current = proposal;
+        await commitReadingForegroundActivation({
+          proposal,
+          now: Date.now(),
+          readable: true,
+        });
+        pendingActivationRef.current = null;
+        setReadingActivationError(null);
+        activatedReadingDocIdsRef.current.add(source.id);
+        offerReasonMapRef.current.set(source.id, preview.topCandidate.reason);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("Stale")) {
+          pendingActivationRef.current = null;
+          return;
+        }
+        setReadingActivationError("queueScroll.readingActivationFailed");
+      }
+    },
+    [strictManual, isNeuralMode, activeTabQueueData.customQueueItems, isActiveTab, renderedItem]
+  );
+
+  const onReadingStop: ReadingStopActionsProps["onCommitted"] = (receipt, action) => {
+    if (!readingStopHost.session || !renderedItem?.documentId) return;
+    if (
+      action !== "Continue" && action !== "Skip" &&
+      !(typeof action === "object" && ("Pick" in action ||
+        ("Flag" in action && action.Flag[0] === "done" && action.Flag[1])))
+    ) return;
+    if (seenReadingStops.current.has(receipt.requestId)) return;
+    seenReadingStops.current.add(receipt.requestId);
+    const session = readingStopHost.session;
+    const origin = currentReadingHost.current;
+    const undoId = crypto.randomUUID();
+    if (!origin.active || !origin.tab || isTransitioning || isRating) return;
+    if (activeTabQueueData.guidedStageKey &&
+      (!guidedSessionController.ownsTab(origin.tab) || !guidedSessionController.canInteract())) return;
+
+    // Preserve the established composition and re-check a document's dates
+    // instead of trusting a stale preview. This does not spend an R/F/P turn.
+    const slots = scrollItemsRef.current;
+    const index = currentIndexRef.current;
+    const stillCurrent = () => {
+      const current = currentReadingHost.current;
+      return current.active && current.tab === origin.tab && current.item === origin.item &&
+        scrollItemsRef.current === slots && currentIndexRef.current === index;
+    };
+    void nextEligibleReadingSlot(slots, index, getReadingStopContext, Date.now, stillCurrent).then((next) => {
+      if (next === null || !stillCurrent()) return;
+      setRecentReadingStop({
+        request: receipt.requestId,
+        title: renderedItem.documentTitle || "",
+        undo: () => session.undo(undoId, receipt.requestId),
+      });
+      setReadingNoticeHovered(false);
+      setReadingNoticeFocused(false);
+      setReadingNoticeRequest(receipt.requestId);
+      currentIndexRef.current = next;
+      setCurrentIndex(next);
+      setRenderedIndex(next);
+      resetScrollToTop();
+    });
+  };
 
   const goToPrevious = useCallback(() => {
+    if (activeTabQueueData.guidedStageKey && (!activeTabId || !guidedSessionController.ownsTab(activeTabId) || !guidedSessionController.canInteract())) return;
     if (currentIndex > 0 && !isTransitioning && !isRating) {
       setIsTransitioning(true);
       const prevIndex = currentIndex - 1;
@@ -3149,7 +3621,7 @@ export function QueueScrollPage() {
         resetScrollToTop();
       }, 300);
     }
-  }, [currentIndex, isTransitioning, isRating, resetScrollToTop]);
+  }, [currentIndex, isTransitioning, isRating, resetScrollToTop, activeTabId, activeTabQueueData.guidedStageKey]);
 
   const advanceAfterRemoval = useCallback((removedItemId: string) => {
     // In neural mode, consuming the just-studied element and refilling on
@@ -3231,6 +3703,73 @@ export function QueueScrollPage() {
     setIsTransitioning(false);
     resetScrollToTop();
   }, [currentIndex, resetScrollToTop, isNeuralMode, scrollItems, documentsMap, toast, t, currentItem]);
+
+  useEffect(() => {
+    const syncRev = subscribeReviewSync((event) => {
+      if (event.source === "scrollMode") return;
+      if (event.type === "review-committed") {
+        if (!event.eligible) {
+          setDueFlashcards((prev) =>
+            prev.filter((item) => canonicalLearningItemId(item.id) !== event.canonicalId)
+          );
+          setRatedFlashcardIds((prev) => {
+            if (prev.has(event.canonicalId)) return prev;
+            const next = new Set(prev);
+            next.add(event.canonicalId);
+            return next;
+          });
+          const matchingScrollItem = scrollItemsRef.current.find(
+            (item) =>
+              item.type === "flashcard" &&
+              item.learningItem &&
+              canonicalLearningItemId(item.learningItem.id) === event.canonicalId
+          );
+          if (matchingScrollItem) {
+            advanceAfterRemoval(matchingScrollItem.id);
+          }
+        } else {
+          const normalized = normalizeLearningItem(event.item as Parameters<typeof normalizeLearningItem>[0]);
+          if (normalized && !normalized.is_suspended) {
+            setDueFlashcards((prev) => {
+              const exists = prev.some(
+                (item) => canonicalLearningItemId(item.id) === event.canonicalId
+              );
+              return exists
+                ? prev.map((item) =>
+                    canonicalLearningItemId(item.id) === event.canonicalId ? normalized : item
+                  )
+                : [...prev, normalized];
+            });
+          }
+        }
+      } else if (event.type === "review-undone") {
+        removedIdsRef.current.delete(event.canonicalId);
+        removedIdsRef.current.delete(`flashcard-${event.canonicalId}`);
+        setRatedFlashcardIds((prev) => {
+          if (!prev.has(event.canonicalId)) return prev;
+          const next = new Set(prev);
+          next.delete(event.canonicalId);
+          return next;
+        });
+        if (event.eligible) {
+          const normalized = normalizeLearningItem(event.item as Parameters<typeof normalizeLearningItem>[0]);
+          if (normalized && !normalized.is_suspended) {
+            setDueFlashcards((prev) => {
+              const exists = prev.some(
+                (item) => canonicalLearningItemId(item.id) === event.canonicalId
+              );
+              return exists
+                ? prev.map((item) =>
+                    canonicalLearningItemId(item.id) === event.canonicalId ? normalized : item
+                  )
+                : [...prev, normalized];
+            });
+          }
+        }
+      }
+    });
+    return syncRev;
+  }, [advanceAfterRemoval]);
 
   const handleProvenanceSnooze = useCallback(
     async (days: number) => {
@@ -3517,7 +4056,11 @@ export function QueueScrollPage() {
   // Mouse wheel scroll detection - only navigate when document can't scroll further
   // For EPUB documents, disable auto-advance to allow user to read through the entire book
   useEffect(() => {
+    if (settings.scrollQueue.wheelNavigationEnabled === false) {
+      return;
+    }
     const handleWheel = (e: WheelEvent) => {
+      if (e.target instanceof Element && e.target.closest("[data-reading-controls-dock]")) return;
       const now = Date.now();
 
       if (now - lastScrollTime.current < scrollCooldown) {
@@ -3556,7 +4099,7 @@ export function QueueScrollPage() {
 
       // Find the scrollable content element
       const target = e.target as HTMLElement;
-      if (target.closest(".assistant-panel")) {
+      if (target.closest(".assistant-panel, [data-reading-controls-dock]")) {
         return;
       }
       const transcriptScrollElement = target.closest('[data-transcript-scroll="true"]') as HTMLElement | null;
@@ -3607,7 +4150,7 @@ export function QueueScrollPage() {
       container.addEventListener("wheel", handleWheel, { passive: true });
       return () => container.removeEventListener("wheel", handleWheel);
     }
-  }, [goToNext, goToPrevious, currentItem, documents]);
+  }, [goToNext, goToPrevious, currentItem, documents, settings.scrollQueue.wheelNavigationEnabled]);
 
   const toggleFullscreen = useCallback(async () => {
     try {
@@ -3675,7 +4218,7 @@ export function QueueScrollPage() {
       ) {
         return;
       }
-      if (typeof target?.closest === "function" && target.closest(".assistant-panel")) {
+      if (typeof target?.closest === "function" && target.closest(".assistant-panel, [data-reading-controls-dock]")) {
         return;
       }
 
@@ -3813,7 +4356,8 @@ export function QueueScrollPage() {
         }
       }
 
-      if (e.key === "F11") {
+      const fullscreenCombo = getShortcutCombo("view.fullscreen");
+      if (fullscreenCombo && eventMatchesCombo(e, fullscreenCombo)) {
         e.preventDefault();
         e.stopImmediatePropagation();
         toggleFullscreen();
@@ -3968,12 +4512,14 @@ export function QueueScrollPage() {
   // the backend schedules natively instead of collapsing via rating_to_grade;
   // the equivalent legacy 1-4 `rating` is still populated.
   const handleRating = async (rating: number, grade?: number) => {
+    if (!allowsNumericReadingRating) return;
+    if (activeTabQueueData.guidedStageKey && (!activeTabId || !guidedSessionController.ownsTab(activeTabId) || !guidedSessionController.canInteract())) return;
 
     if (!currentItem) {
       return;
     }
 
-    if (isRating) {
+    if (isRating || guidedRating.current) {
       return;
     }
 
@@ -3985,6 +4531,10 @@ export function QueueScrollPage() {
       return;
     }
 
+    let resolveGuidedRating: (() => void) | undefined;
+    if (activeTabQueueData.guidedStageKey) {
+      guidedRating.current = new Promise(resolve => { resolveGuidedRating = resolve; });
+    }
     setIsRating(true);
     const ratedItemId = currentItem.id;
 
@@ -4008,6 +4558,9 @@ export function QueueScrollPage() {
           next.add(extractId);
           return next;
         });
+        if (rating >= 2) {
+          pruneCustomQueueItem((item) => item.itemType === "video-extract" && (item.entityId ?? item.id) === extractId);
+        }
         const nextSessionCount = itemsReviewedThisSession + 1;
         setItemsReviewedThisSession(nextSessionCount);
         if (nextSessionCount > 0 && nextSessionCount % 5 === 0) {
@@ -4038,6 +4591,7 @@ export function QueueScrollPage() {
 
         // Use the engaging FSRS-6 scheduler!
         const result = await rateDocumentEngaging(currentItem.documentId, rating, timeTaken);
+        playDocumentRatedSound(rating);
         emitInteractionFeedback("queue.document-rated", {
           rating,
           grade,
@@ -4054,6 +4608,15 @@ export function QueueScrollPage() {
           newSet.add(currentItem.documentId!);
           return newSet;
         });
+        // Synchronize Reading Queue store so completed documents do not persist in Queue tab
+        if (result?.next_review_date && new Date(result.next_review_date).getTime() <= Date.now()) {
+          useQueueStore.getState().applyItemDelta(currentItem.documentId, {
+            dueDate: result.next_review_date,
+          });
+        } else {
+          useQueueStore.getState().removeItemsLocally([currentItem.documentId]);
+          pruneCustomQueueItem((item) => item.itemType === "document" && item.documentId === currentItem.documentId);
+        }
 
         // Track items reviewed this session
         const nextSessionCount = itemsReviewedThisSession + 1;
@@ -4083,8 +4646,9 @@ export function QueueScrollPage() {
       } else if (currentItem.type === "flashcard" && currentItem.learningItem) {
         // Rate flashcard using the active scheduler (FSRS/Classic four-grade, or
         // Adaptive/Precision natively via `grade`).
+        let updatedLearningItem: Awaited<ReturnType<typeof submitReview>> | undefined;
         try {
-          await submitReview(currentItem.learningItem.id, rating, timeTaken, undefined, {
+          updatedLearningItem = await submitReview(currentItem.learningItem.id, rating, timeTaken, undefined, {
             algorithm: settings.learning.algorithm,
           });
           token?.release();
@@ -4093,6 +4657,16 @@ export function QueueScrollPage() {
           throw err;
         }
         emitInteractionFeedback("review.card-graded", { rating }, { interactionId: createFeedbackInteractionId(), origin: "user" });
+
+        // Synchronize Reading Queue, Review View, and mounted Scroll Mode sessions
+        if (updatedLearningItem) {
+          reconcileScheduledReview(updatedLearningItem, {
+            source: "scrollMode",
+            buryExtractId: currentItem.learningItem.extract_id ?? null,
+          });
+        } else {
+          useQueueStore.getState().removeItemsLocally([currentItem.learningItem.id]);
+        }
 
         // Track items reviewed
         setItemsReviewedThisSession(prev => prev + 1);
@@ -4106,10 +4680,22 @@ export function QueueScrollPage() {
           next.add(currentItem.learningItem!.id);
           return next;
         });
+        const flashcardScheduledFuture = updatedLearningItem?.due_date
+          ? Date.parse(updatedLearningItem.due_date) > endOfUtcDayMs()
+          : rating >= 2;
+        if (flashcardScheduledFuture) {
+          const ratedCardId = currentItem.learningItem.id;
+          pruneCustomQueueItem((item) => {
+            if (item.itemType !== "learning-item") return false;
+            const rawId = (item.learningItemId ?? item.id).replace(/^flashcard-/, "");
+            return rawId === ratedCardId || item.id === currentItem.id;
+          });
+        }
         advanceAfterRemoval(ratedItemId);
       } else if (currentItem.type === "rss" && currentItem.rssItem && currentItem.rssFeed) {
         // Mark RSS item as read
         await markItemReadAuto(currentItem.rssFeed.id, currentItem.rssItem.id, true);
+        playDocumentRatedSound(3);
 
         // Track read RSS item to prevent re-appearance in custom subset rebuilds
         setReadRssItemIds(prev => {
@@ -4117,6 +4703,8 @@ export function QueueScrollPage() {
           newSet.add(currentItem.rssItem!.id);
           return newSet;
         });
+        const ratedRssId = currentItem.rssItem.id;
+        pruneCustomQueueItem((item) => item.itemType === "rss-article" && (item.id === currentItem.id || (item as any).rssItem?.id === ratedRssId));
 
         // Track items reviewed
         setItemsReviewedThisSession(prev => prev + 1);
@@ -4125,7 +4713,8 @@ export function QueueScrollPage() {
         // handle refreshing the full list (filtering out read items via readRssItemIds)
         advanceAfterRemoval(ratedItemId);
       } else if (currentItem.type === "extract" && currentItem.extract) {
-        await submitExtractReview(currentItem.extract.id, rating, timeTaken);
+        const updatedExtract = await submitExtractReview(currentItem.extract.id, rating, timeTaken);
+        useQueueStore.getState().removeItemsLocally([currentItem.extract.id]);
 
         // Track items reviewed
         setItemsReviewedThisSession(prev => prev + 1);
@@ -4137,10 +4726,18 @@ export function QueueScrollPage() {
           next.add(currentItem.extract!.id);
           return next;
         });
+        const extractScheduledFuture = updatedExtract?.next_review_date
+          ? Date.parse(updatedExtract.next_review_date) > endOfUtcDayMs()
+          : rating >= 2;
+        if (extractScheduledFuture) {
+          const ratedExtractId = currentItem.extract.id;
+          pruneCustomQueueItem((item) => item.itemType === "extract" && (item.extractId ?? item.id) === ratedExtractId);
+        }
         advanceAfterRemoval(ratedItemId);
       } else if (currentItem.type === "podcast" && currentItem.podcastEpisode) {
         // Mark podcast episode as played
         await markEpisodePlayed(currentItem.podcastEpisode.id, true);
+        pruneCustomQueueItem((item) => item.id === currentItem.id);
 
         // Track items reviewed
         setItemsReviewedThisSession(prev => prev + 1);
@@ -4159,6 +4756,8 @@ export function QueueScrollPage() {
         error instanceof Error ? error.message : t("queueScroll.pleaseTryAgain")
       );
     } finally {
+      resolveGuidedRating?.();
+      guidedRating.current = null;
       // Always reset isRating after a short delay, even on error
       setTimeout(() => {
         setIsRating(false);
@@ -4172,6 +4771,7 @@ export function QueueScrollPage() {
   }, [handleRating]);
 
   const handleDismiss = async () => {
+    if (activeTabQueueData.guidedStageKey && (!activeTabId || !guidedSessionController.ownsTab(activeTabId) || !guidedSessionController.canInteract())) return;
 
     if (!currentItem) {
       return;
@@ -4252,6 +4852,7 @@ export function QueueScrollPage() {
           newSet.add(currentItem.documentId!);
           return newSet;
         });
+        pruneCustomQueueItem((item) => item.itemType === "document" && item.documentId === currentItem.documentId);
 
         // Track items reviewed this session
         setItemsReviewedThisSession((prev) => prev + 1);
@@ -4273,6 +4874,11 @@ export function QueueScrollPage() {
           const next = new Set(prev);
           next.add(cardId);
           return next;
+        });
+        pruneCustomQueueItem((item) => {
+          if (item.itemType !== "learning-item") return false;
+          const rawId = (item.learningItemId ?? item.id).replace(/^flashcard-/, "");
+          return rawId === cardId || item.id === currentItem.id;
         });
 
         toast.success(
@@ -4296,6 +4902,7 @@ export function QueueScrollPage() {
           next.add(extractId);
           return next;
         });
+        pruneCustomQueueItem((item) => item.itemType === "extract" && (item.extractId ?? item.id) === extractId);
 
         toast.success(
           t("queueScroll.extractDeleted") !== "queueScroll.extractDeleted" ? t("queueScroll.extractDeleted") : "Extract deleted",
@@ -4357,6 +4964,8 @@ export function QueueScrollPage() {
     // Track the last scrollable element we found during the move so the edge
     // check at touchend stays consistent even if target changed mid-gesture.
     let trackedScrollEl: HTMLElement | null = null;
+    let extractReadingScroll: HTMLElement | null = null;
+    let extractReadingStart = 0;
 
     const handleTouchStart = (e: TouchEvent) => {
       touchStartX = e.touches[0].clientX;
@@ -4366,6 +4975,10 @@ export function QueueScrollPage() {
       touchStartTime = Date.now();
       touchStartTarget = e.target;
       trackedScrollEl = null;
+      extractReadingScroll = e.target instanceof HTMLElement
+        ? e.target.closest<HTMLElement>("[data-extract-reading-scroll]")
+        : null;
+      extractReadingStart = extractReadingScroll?.scrollTop ?? 0;
       longPressTriggered = false;
       if (longPressTimeout) clearTimeout(longPressTimeout);
       if (isMobile && isEligibleOverlayTapTarget(touchStartTarget)) {
@@ -4411,7 +5024,7 @@ export function QueueScrollPage() {
       const velocity = deltaTime > 0 ? Math.sqrt(deltaX * deltaX + deltaY * deltaY) / deltaTime : 0;
 
       const target = e.target as HTMLElement;
-      if (target.closest(".assistant-panel")) return;
+      if (target.closest(".assistant-panel, [data-reading-controls-dock]")) return;
 
       if (isStationaryTap(
         { x: touchStartX, y: touchStartY },
@@ -4448,6 +5061,13 @@ export function QueueScrollPage() {
       const minDragDistance = 90;
       const minFlickVelocity = 0.45;
       if (absDeltaY < minDragDistance && velocity < minFlickVelocity) return;
+
+      if (target.closest("[data-extract-rating-footer]")) return;
+      if (extractReadingScroll) {
+        const { scrollTop, scrollHeight, clientHeight } = extractReadingScroll;
+        if (scrollTop !== extractReadingStart) return;
+        if (deltaY < 0 ? scrollTop < scrollHeight - clientHeight - 1 : scrollTop > 1) return;
+      }
 
       // Determine document type so we can pick the right "at edge?" signal.
       let isScrollableDocument = false;
@@ -4686,6 +5306,10 @@ export function QueueScrollPage() {
   }, [activeRssSelection, clearRssTextSelection]);
 
   const handleExit = () => {
+    if (activeTabQueueData.guidedStageKey && activeTabId && guidedSessionController.ownsTab(activeTabId)) {
+      void guidedSessionController.end("finished");
+      return;
+    }
     if (activeTabId) {
       closeTab(activeTabId);
     }
@@ -4698,7 +5322,7 @@ export function QueueScrollPage() {
    * queue is never mutated — neural mode only reads it.
    */
   const handleGoNeural = useCallback(async () => {
-    if (getQueueOrderingMode() === "strict_manual") return;
+    if (activeTabQueueData.guidedStageKey || getQueueOrderingMode() === "strict_manual") return;
     const seed = neuralSeedFromItem(currentItem);
     if (!seed) return; // RSS/podcast have no element_tree node.
     setIsNeuralLoading(true);
@@ -4760,7 +5384,7 @@ export function QueueScrollPage() {
     } finally {
       setIsNeuralLoading(false);
     }
-  }, [currentItem, documentsMap, scrollItems, currentIndex, toast, t, settings]);
+  }, [currentItem, documentsMap, scrollItems, currentIndex, toast, t, settings, activeTabQueueData.guidedStageKey]);
 
   /**
    * Exit neural review: restore the exact reading session (items + position)
@@ -4839,6 +5463,10 @@ export function QueueScrollPage() {
           composition={settings.scrollQueue.composition}
           autoProceed={settings.scrollQueue.autoProceed}
           ratingOrbsPosition={settings.scrollQueue.ratingOrbsPosition}
+          readingControlsPosition={settings.scrollQueue.readingControlsPosition}
+          recentReadingDecision={recentReadingStop?.title}
+          onUndoReadingDecision={recentReadingStop ? undoRecentReadingStop : undefined}
+          undoReadingDecisionPending={undoingReadingStop !== null}
           onUpdateSetting={(key, value) => updateSettingsCategory("scrollQueue", { [key]: value })}
           onUpdateComposition={(composition) => updateSettingsCategory("scrollQueue", { composition })}
           compositionReport={compositionReport}
@@ -4846,6 +5474,17 @@ export function QueueScrollPage() {
       </div>
     );
   }
+
+  const extractPlaybackControls = renderedItem?.type === "extract" && renderedItem.extract && (
+    <ReaderTTSControls
+      text={stripHtmlToText(renderedItem.extract.content || "")}
+      documentId={renderedItem.extract.document_id}
+      onComplete={() => {
+        void handleRating(3);
+      }}
+      className={isMobile ? undefined : "absolute z-40 bottom-3 left-1/2 -translate-x-1/2"}
+    />
+  );
 
   return (
     <div
@@ -4856,7 +5495,7 @@ export function QueueScrollPage() {
       <div
         className="flex h-full min-h-0 w-full overflow-hidden"
       >
-        {!isMobile && isAssistantVisible && renderedItem && renderedItem.type !== "flashcard" && assistantPosition === "left" && (
+        {!isMobile && canFitAssistant && isAssistantVisible && renderedItem && renderedItem.type !== "flashcard" && assistantPosition === "left" && (
           <>
             {/* Model Chooser - Above Assistant */}
             <div className="flex-shrink-0 flex flex-col items-center gap-2 p-2 border-r border-border bg-card z-10">
@@ -4878,6 +5517,7 @@ export function QueueScrollPage() {
               <AssistantPanel
                 conversationKey={queueItemConversationKey}
                 conversationId={queueItemConversationKey}
+                onClearSelection={clearAssistantSelection}
                 context={liveVideoContext ? { ...assistantContext, type: "video" as const, documentId: (renderedItem ?? currentItem)?.documentId,
                   content: liveVideoContext.transcript, status: liveVideoContext.transcript?.trim() ? "ready" : liveVideoContext.transcriptStatus === "loading" ? "loading" : "unavailable",
                   transcriptStatus: liveVideoContext.transcriptStatus ?? (liveVideoContext.transcript?.trim() ? "ready-full" : undefined),
@@ -4909,29 +5549,52 @@ export function QueueScrollPage() {
             isTransitioning ? "opacity-0" : "opacity-100"
           )}
           style={{
-            minWidth: READER_MIN_WIDTH,
+            minWidth: `min(100%, ${READER_MIN_WIDTH}px)`,
             ["--queue-chrome-top" as any]: "68px",
             ["--queue-chrome-bottom" as any]: "92px",
           }}
         >
           {renderedItem?.type === "video-extract" && renderedItem.videoExtract ? (
-            <DocumentViewer
-              key={`video-extract-${renderedItem.videoExtract.id}`}
-              documentId={renderedItem.videoExtract.documentId}
-              focusedVideoExtractId={renderedItem.videoExtract.id}
-              openedFrom="queue"
-              embedded={true}
-              hideRatingOrbs={true}
-              onVideoContextChange={setLiveVideoContext}
-              onSelectionChange={setSelection}
-              onScrollPositionChange={setScrollState}
-              contextPageWindow={2}
-              onEnded={() => {
-                if (settings.scrollQueue.autoProceed) goToNext();
-              }}
-              onPriorityShortcut={openCurrentItemPriority}
-              onArchive={() => goToNext()}
-            />
+            <div className="relative h-full min-h-0">
+              <DocumentViewer
+                key={`video-extract-${renderedItem.videoExtract.id}`}
+                documentId={renderedItem.videoExtract.documentId}
+                focusedVideoExtractId={renderedItem.videoExtract.id}
+                openedFrom="queue"
+                embedded={true}
+                hideRatingOrbs={true}
+                onVideoContextChange={setLiveVideoContext}
+                clearSelectionRef={readerClearSelectionRef}
+                onSelectionChange={setSelection}
+                onScrollPositionChange={setScrollState}
+                contextPageWindow={2}
+                onEnded={() => {
+                  if (settings.scrollQueue.autoProceed) goToNext();
+                }}
+                onPriorityShortcut={openCurrentItemPriority}
+                onArchive={() => goToNext()}
+              />
+              {queueLanguageLearningEnabled && queueActiveLanguageProfile && (
+                <button
+                  type="button"
+                  className="absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-md border border-border bg-background/95 px-2.5 py-1.5 text-xs font-medium text-foreground shadow-sm hover:bg-muted"
+                  onClick={() => {
+                    const request = queueVideoExtractTutorRequest({
+                      extractId: renderedItem.videoExtract!.id,
+                      documentId: renderedItem.videoExtract!.documentId,
+                      title: renderedItem.videoExtract!.title,
+                      startTime: renderedItem.videoExtract!.startTime,
+                      endTime: renderedItem.videoExtract!.endTime,
+                      languageTag: queueActiveLanguageProfile.targetLanguage,
+                      profileId: queueActiveLanguageProfile.id,
+                    });
+                    if (request) dispatchLanguageHostAction(request);
+                  }}
+                >
+                  <ChatCircle className="h-3.5 w-3.5" aria-hidden="true" /> {t("languageLearning.tutor.queueAsk")}
+                </button>
+              )}
+            </div>
           ) : renderedItem?.type === "document" && scrollViewMode !== "document" ? (
             scrollViewMode === "extracts" ? (
               <QueueExtractsView documentId={renderedItem.documentId!} />
@@ -4942,20 +5605,38 @@ export function QueueScrollPage() {
             const doc = documents.find(d => d.id === renderedItem.documentId);
             const isAudioEdition = Boolean(renderedItem.hasAudioEdition);
             const shouldAutoPlayEdition =
-              isAudioEdition && (!GLOBAL_AUDIO_PLAYBACK_ENABLED || useAudioPlaybackStore.getState().snapshot === null);
+              !activeTabQueueData.guidedStageKey && isAudioEdition && (!GLOBAL_AUDIO_PLAYBACK_ENABLED || useAudioPlaybackStore.getState().snapshot === null);
             return (
               <DocumentViewer
                 key={renderedItem.documentId}
                 documentId={renderedItem.documentId!}
+                onReadingControlsDock={setReadingDock}
+                readingStopSession={readingStopHost.session ? {
+                  ...readingStopHost.session,
+                  offerReason: offerReasonMapRef.current.get(renderedItem.documentId!),
+                  onCommitted: onReadingStop,
+                } : null}
+                onReadableSource={(source) => {
+                  void commitForegroundReadingSlot(source);
+                }}
+                onLoadFailure={(id, message) => {
+                  failedReadingDocIdsRef.current.add(id);
+                  setReadingLoadError({ id, message });
+                }}
+                initialJump={readingStopHost.session?.initialJump}
                 openedFrom="queue"
                 listenToEdition={isAudioEdition}
                 autoPlay={shouldAutoPlayEdition}
                 embedded={true}
                 hideRatingOrbs={true}
                 onVideoContextChange={setLiveVideoContext}
+                clearSelectionRef={readerClearSelectionRef}
                 onSelectionChange={setSelection}
                 onScrollPositionChange={setScrollState}
-                onPdfContextTextChange={setPdfContextText}
+                onPdfContextTextChange={(text, window) => {
+                  if (window) pdfTextWindowRef.current = window;
+                  setPdfContextText(text);
+                }}
                 onPdfOcrContextTextChange={setPdfOcrContextText}
                 contextPageWindow={2}
                 extractPostCreateBehavior="stay-in-reader"
@@ -5173,14 +5854,9 @@ export function QueueScrollPage() {
                   </div>
                 ) : (renderedItem.rssItem?.content || renderedItem.rssItem?.description || (showFullContent && fullContentMap.get(renderedItem.rssItem.id))) ? (
                   <div
+                    ref={setRssSpeechRoot}
                     className="prose prose-lg max-w-none text-foreground reading-prose"
-                    dangerouslySetInnerHTML={{
-                      __html: sanitizeHtml(
-                        showFullContent
-                          ? cleanArticleHtml(fullContentMap.get(renderedItem.rssItem.id) || renderedItem.rssItem.fullContent || "")
-                          : (renderedItem.rssItem.content || renderedItem.rssItem.description || "")
-                      )
-                    }}
+                    dangerouslySetInnerHTML={{ __html: rssHtml }}
                   />
                 ) : (
                   <div className="text-center py-12 text-muted-foreground">
@@ -5236,6 +5912,9 @@ export function QueueScrollPage() {
               extract={renderedItem.extract}
               documentTitle={renderedItem.documentTitle}
               onRate={handleRating}
+              isRating={isRating}
+              mobileRatingFooterRef={setMobileExtractRatingFooter}
+              mobilePlaybackControls={isMobile ? extractPlaybackControls : undefined}
               onCreateCloze={(text, range) => setActiveExtractForCloze({ id: renderedItem.extract!.id, text, extractContent: renderedItem.extract!.content, range })}
               onCreateQA={() => setActiveExtractForQA(renderedItem.extract!.id)}
               onCreateFlashcard={(_selectedText) => setFlashcardStudioSeed({
@@ -5257,11 +5936,9 @@ export function QueueScrollPage() {
 
           {renderedItem?.type === "rss" && (
             <ReaderTTSControls
-              text={stripHtmlToText(
-                showFullContent
-                  ? (fullContentMap.get(renderedItem.rssItem?.id || "") || renderedItem.rssItem?.fullContent || renderedItem.rssItem?.content || renderedItem.rssItem?.description || "")
-                  : (renderedItem.rssItem?.content || renderedItem.rssItem?.description || "")
-              )}
+              text={rssSpeechSections[0]?.text ?? ""}
+              sections={rssSpeechSections}
+              highlightContainer={rssSpeechRoot}
               onComplete={() => {
                 void handleRating(1);
               }}
@@ -5272,26 +5949,15 @@ export function QueueScrollPage() {
             />
           )}
 
-          {renderedItem?.type === "extract" && renderedItem.extract && (
-            <ReaderTTSControls
-              text={stripHtmlToText(renderedItem.extract.content || "")}
-              documentId={renderedItem.extract.document_id}
-              onComplete={() => {
-                void handleRating(3);
-              }}
-              className={cn(
-                "absolute z-40 bottom-3 left-3 right-3",
-                !isMobile && "left-1/2 right-auto -translate-x-1/2"
-              )}
-            />
-          )}
+          {!isMobile && extractPlaybackControls}
         </div>
-        {!isMobile && isAssistantVisible && renderedItem && renderedItem.type !== "flashcard" && assistantPosition === "right" && (
+        {!isMobile && canFitAssistant && isAssistantVisible && renderedItem && renderedItem.type !== "flashcard" && assistantPosition === "right" && (
           <>
             <div className="flex-shrink-0 h-full min-h-0 z-10">
               <AssistantPanel
                 conversationKey={queueItemConversationKey}
                 conversationId={queueItemConversationKey}
+                onClearSelection={clearAssistantSelection}
                 context={liveVideoContext ? { ...assistantContext, type: "video" as const, documentId: (renderedItem ?? currentItem)?.documentId,
                   content: liveVideoContext.transcript, status: liveVideoContext.transcript?.trim() ? "ready" : liveVideoContext.transcriptStatus === "loading" ? "loading" : "unavailable",
                   transcriptStatus: liveVideoContext.transcriptStatus ?? (liveVideoContext.transcript?.trim() ? "ready-full" : undefined),
@@ -5678,7 +6344,12 @@ export function QueueScrollPage() {
         onClose={() => setShowSettings(false)}
         composition={settings.scrollQueue.composition}
         autoProceed={settings.scrollQueue.autoProceed}
+        wheelNavigationEnabled={settings.scrollQueue.wheelNavigationEnabled ?? true}
         ratingOrbsPosition={settings.scrollQueue.ratingOrbsPosition}
+        readingControlsPosition={settings.scrollQueue.readingControlsPosition}
+        recentReadingDecision={recentReadingStop?.title}
+        onUndoReadingDecision={recentReadingStop ? undoRecentReadingStop : undefined}
+        undoReadingDecisionPending={undoingReadingStop !== null}
         onUpdateSetting={(key, value) => updateSettingsCategory('scrollQueue', { [key]: value })}
         onUpdateComposition={(composition) => updateSettingsCategory('scrollQueue', { composition })}
         compositionReport={compositionReport}
@@ -5686,7 +6357,8 @@ export function QueueScrollPage() {
 
       {/* End-of-Item Micro-Triage Bar above [data-rating-dock] */}
       {showControls && renderedItem && renderedItem.type !== "flashcard" && !isMobile && (
-        <div className="fixed bottom-[88px] left-1/2 -translate-x-1/2 z-20 pointer-events-auto">
+        <div className="fixed bottom-[88px] left-1/2 -translate-x-1/2 z-20 pointer-events-auto"
+          style={readingDockLift > 0 ? { bottom: readingDockLift + 120 } : undefined}>
           <EndOfItemTriageBar
             enableSpaceKey={renderedItem.type === "extract"}
             onNext={goToNext}
@@ -5724,10 +6396,66 @@ export function QueueScrollPage() {
       )}
 
       {/* Overlay Controls */}
+      {readingActivationError && pendingActivationRef.current && (
+        <div role="alert" className="absolute inset-x-2 top-14 z-30 mx-auto flex max-w-md items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-card p-2 text-sm shadow-md">
+          <span>{t(readingActivationError)}</span>
+          <button
+            type="button"
+            className="min-h-11 rounded bg-primary px-3 font-medium text-primary-foreground"
+            onClick={() => {
+              const p = pendingActivationRef.current;
+              if (p) void commitForegroundReadingSlot({ id: p.document, revision: p.contentRevision });
+            }}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+      {readingLoadError && (
+        <div role="alert" className="absolute inset-x-2 top-14 z-30 mx-auto flex max-w-md items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-card p-2 text-sm shadow-md">
+          <span>{t("queueScroll.readingLoadFailed", { error: readingLoadError.message })}</span>
+          <button
+            type="button"
+            className="min-h-11 rounded bg-primary px-3 font-medium text-primary-foreground"
+            onClick={() => {
+              failedReadingDocIdsRef.current.delete(readingLoadError.id);
+              setReadingLoadError(null);
+            }}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+      {isActiveTab && recentReadingStop && recentReadingStop.request === readingNoticeRequest && (
+        <div
+          className="absolute inset-x-2 top-[max(3.5rem,env(safe-area-inset-top))] z-30 mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 rounded-lg border bg-card p-2 text-sm shadow-md"
+          onMouseEnter={() => setReadingNoticeHovered(true)}
+          onMouseLeave={() => setReadingNoticeHovered(false)}
+          onFocus={() => setReadingNoticeFocused(true)}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setReadingNoticeFocused(false);
+          }}
+        >
+          <span role="status" className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            {t("queueScroll.readingDecisionSaved")} {recentReadingStop.title}
+          </span>
+          <button type="button" className="min-h-11 px-3 font-medium disabled:opacity-50"
+            disabled={undoingReadingStop !== null}
+            onClick={undoRecentReadingStop}>
+            {t("queue.undo")}
+          </button>
+          <button type="button" className="min-h-11 px-2" onClick={() => setReadingNoticeRequest(null)}>
+            {t("common.dismiss")}
+          </button>
+        </div>
+      )}
+
       <ScrollOverlayControls
+        readingDockLift={readingDockLift}
         showControls={showControls}
-        showRatingControls={!isMobile || showRatingControls}
+        showRatingControls={allowsNumericReadingRating && (!isMobile || showRatingControls)}
         isMobile={isMobile}
+        mobileRatingFooter={isMobile ? mobileExtractRatingFooter : null}
         ratingOrbsPosition={settings.scrollQueue.ratingOrbsPosition}
         onUpdateRatingOrbsPosition={(pos) => updateSettingsCategory('scrollQueue', { ratingOrbsPosition: pos })}
         isEpub={(() => {
@@ -5751,7 +6479,7 @@ export function QueueScrollPage() {
             : false)
         }
         scrollViewMode={scrollViewMode}
-        helpText={currentItem?.type === "document" ? (() => {
+        helpText={readingStopHost.session ? t("queueScroll.helpTextReadingControls") : currentItem?.type === "document" ? (() => {
           const doc = documents.find(d => d.id === currentItem?.documentId);
           const fileType = doc?.fileType || doc?.filePath?.split('.').pop()?.toLowerCase();
           return fileType === "epub" || fileType === "pdf" || fileType === "audio"
@@ -5816,7 +6544,7 @@ export function QueueScrollPage() {
         isNeuralMode={isNeuralMode}
         neuralRemaining={neuralRemaining}
         isNeuralLoading={isNeuralLoading}
-        canGoNeural={!strictManual && !!currentItem && (currentItem.type === "document" || currentItem.type === "flashcard" || currentItem.type === "extract")}
+        canGoNeural={!activeTabQueueData.guidedStageKey && !strictManual && !!currentItem && (currentItem.type === "document" || currentItem.type === "flashcard" || currentItem.type === "extract")}
         onGoNeural={handleGoNeural}
         onExitNeural={handleExitNeural}
         detailsButton={detailsTarget ? (

@@ -1,9 +1,11 @@
+import { buildEpubSpeechSection, type EpubSpeechSection } from "../../utils/ttsTextExtraction";
+import { useSessionCheckpoint } from "../../lib/learning-runtime/useSessionSurface";
 import { useResolvedThemeAppearance } from '../../themes/appearanceContext';
 import { paperReaderCss } from '../../themes/paperMaterialCss';
 import { preserveEpubPublisherStyles, restoreEpubPublisherStyles, epubUsesPublisherAppearance, setEpubDefaultStyleEnabled } from './epubAppearance';
 import { epubAnnotationTargetsAtPoint, type ReaderContextMenuPayload, type PersistedEpubHighlight } from "./annotationContextMenu";
 import { useBreakoutOverlay } from "./BreakoutOverlayModal";
-import { useEffect, useRef, useState, useCallback, type MouseEvent } from "react";
+import { useEffect, useRef, useState, useCallback, type MouseEvent, type ReactNode } from "react";
 import type { EpubSelectionContext, SelectionContext } from "../../types/selection";
 import type { DocumentMetadata, Document } from "../../types/document";
 import ePub from "epubjs";
@@ -44,7 +46,10 @@ import { ReaderTapZones } from "./ReaderTapZones";
 import { loadSavedDisplayMode, loadSavedEinkSettings, resolveEffectiveEinkMode } from "../../lib/displayMode";
 import { attachIframePointerActivityForwarder } from "../../utils/iframePointerActivity";
 import { attachInterfaceZoomToWindow } from "../../lib/interfaceZoom/iframeForwarding";
+import { attachMouseNavigationToWindow } from "../../hooks/useMouseNavigation";
+import { canElementScrollHorizontally, createHorizontalWheelPageTurner } from "../../lib/horizontalWheelNavigation";
 import type { EpubVimRuntime } from "../../utils/vim/readerRuntimes";
+import { attachEmbeddedImageViewer, type EmbeddedImageOpenDetails } from "./embeddedImageDom";
 
 // Define outside component to keep a stable reference across renders
 const FONT_FAMILY_MAP: Record<string, string> = {
@@ -260,6 +265,90 @@ export function isEpubCoverSection(contents: any, context?: any): boolean {
 
   return false;
 }
+
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+/**
+ * Rewrites relative resource URLs (images, SVG `<image>`, media, stylesheets)
+ * in an EPUB section document to absolute URLs against `sectionUrl`.
+ *
+ * When opening an EPUB via `/epub-entries/<token>/` (`openAs: "directory"`),
+ * epub.js skips blobUrl replacement and relies on `<base href>` inside an
+ * `<iframe srcdoc>`. Resolving resource attributes directly ensures images load
+ * reliably even when WebViews restrict or ignore `<base>` in `srcdoc` frames.
+ */
+export function resolveEpubSectionResourceUrls(
+  doc: globalThis.Document | undefined,
+  sectionUrl: string | undefined,
+): void {
+  if (!doc || !sectionUrl || !/^https?:\/\//i.test(sectionUrl)) return;
+
+  const epubEntriesRootMatch = sectionUrl.match(/^(https?:\/\/[^/]+\/epub-entries\/[^/]+\/)/i);
+  const epubRootUrl = epubEntriesRootMatch?.[1];
+
+  const resolveUrl = (raw: string | null): string | null => {
+    const trimmed = raw?.trim();
+    if (!trimmed || /^(?:data:|blob:|https?:|#|mailto:|tel:|javascript:)/i.test(trimmed)) {
+      return null;
+    }
+    try {
+      if (trimmed.startsWith("/") && !trimmed.startsWith("//") && epubRootUrl) {
+        return new URL(trimmed.slice(1), epubRootUrl).toString();
+      }
+      return new URL(trimmed, sectionUrl).toString();
+    } catch {
+      return null;
+    }
+  };
+
+  doc.querySelectorAll("img[src], source[src], video[src], audio[src], track[src], embed[src], input[src]").forEach((el) => {
+    const resolved = resolveUrl(el.getAttribute("src"));
+    if (resolved) el.setAttribute("src", resolved);
+  });
+
+  doc.querySelectorAll("video[poster]").forEach((el) => {
+    const resolved = resolveUrl(el.getAttribute("poster"));
+    if (resolved) el.setAttribute("poster", resolved);
+  });
+
+  doc.querySelectorAll("img[srcset], source[srcset]").forEach((el) => {
+    const srcset = el.getAttribute("srcset");
+    if (!srcset) return;
+    const rewritten = srcset
+      .split(",")
+      .map((part) => {
+        const trimmed = part.trim();
+        if (!trimmed) return part;
+        const spaceIdx = trimmed.search(/\s/);
+        const urlPart = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
+        const descPart = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx);
+        const resolved = resolveUrl(urlPart);
+        return resolved ? `${resolved}${descPart}` : trimmed;
+      })
+      .join(", ");
+    el.setAttribute("srcset", rewritten);
+  });
+
+  doc.querySelectorAll("image").forEach((el) => {
+    const resolvedHref = resolveUrl(el.getAttribute("href"));
+    if (resolvedHref) el.setAttribute("href", resolvedHref);
+
+    const xlinkNsVal = el.getAttributeNS?.(XLINK_NS, "href");
+    const resolvedXlinkNs = resolveUrl(xlinkNsVal ?? null);
+    if (resolvedXlinkNs && typeof el.setAttributeNS === "function") {
+      el.setAttributeNS(XLINK_NS, "xlink:href", resolvedXlinkNs);
+    } else {
+      const resolvedXlink = resolveUrl(el.getAttribute("xlink:href"));
+      if (resolvedXlink) el.setAttribute("xlink:href", resolvedXlink);
+    }
+  });
+
+  doc.querySelectorAll("link[href]").forEach((el) => {
+    const resolved = resolveUrl(el.getAttribute("href"));
+    if (resolved) el.setAttribute("href", resolved);
+  });
+}
+
 
 
 /**
@@ -526,7 +615,7 @@ interface EPUBViewerProps {
    * (body.textContent, whitespace-trimmed) and `spineIndex`/`href` identify
    * the section so speech offsets resolve to EPUB anchors.
    */
-  onSpeechSectionsChange?: (sections: Array<{ spineIndex: number; href: string; text: string }>) => void;
+  onSpeechSectionsChange?: (sections: EpubSpeechSection[]) => void;
   /** Full-spine speech text for alignment features that need the whole book. */
   onAllSpeechSectionsChange?: (sections: Array<{ spineIndex: number; href: string; text: string }>) => void;
   /**
@@ -570,7 +659,11 @@ interface EPUBViewerProps {
   onSyncWordClick?: (charOffset: number, chapterHref: string) => void;
   metadata?: DocumentMetadata;
   onIframeWindowReady?: (iframeWindow: Window) => void;
+  onImageOpen?: (image: EmbeddedImageOpenDetails) => void;
   onBack?: () => void;
+  readingToolbarAction?: ReactNode;
+  autoFocusContent?: boolean;
+  isReaderActive?: boolean;
   embedded?: boolean;
   onVimRuntimeChange?: (runtime: EpubVimRuntime | null) => void;
   /**
@@ -639,12 +732,20 @@ export function EPUBViewer({
   onSyncWordClick,
   metadata,
   onIframeWindowReady,
+  onImageOpen,
   onBack,
+  readingToolbarAction,
+  autoFocusContent = true,
+  isReaderActive = true,
   embedded = false,
   onVimRuntimeChange,
   selectionInteractionBridge,
   passageContentBridge,
 }: EPUBViewerProps) {
+  const onImageOpenRef = useRef(onImageOpen);
+  onImageOpenRef.current = onImageOpen;
+  const autoFocusContentRef = useRef(autoFocusContent);
+  autoFocusContentRef.current = autoFocusContent;
   const viewerRef = useRef<HTMLDivElement>(null);
   const { attachToDocument: attachBreakoutToDocument, breakoutTrigger, breakoutModal } = useBreakoutOverlay(viewerRef);
   const attachBreakoutToDocumentRef = useRef(attachBreakoutToDocument);
@@ -670,7 +771,7 @@ export function EPUBViewer({
   const [containerHasSize, setContainerHasSize] = useState(false);
 
   useEffect(() => {
-    if (!embedded) return;
+    if (!embedded || !isReaderActive) return;
     const openToc = () => setShowTocDrawer(true);
     const openSettings = () => setShowSettingsSheet(true);
     window.addEventListener("plethora-epub-open-toc", openToc);
@@ -679,7 +780,7 @@ export function EPUBViewer({
       window.removeEventListener("plethora-epub-open-toc", openToc);
       window.removeEventListener("plethora-epub-open-settings", openSettings);
     };
-  }, [embedded]);
+  }, [embedded, isReaderActive]);
 
   // ResizeObserver to track container visibility/dimensions
   useEffect(() => {
@@ -699,6 +800,7 @@ export function EPUBViewer({
   }, []);
 
   useEffect(() => {
+    if (!isReaderActive) return;
     const handleOpenToc = () => {
       setShowTocDrawer(true);
     };
@@ -713,7 +815,7 @@ export function EPUBViewer({
       window.removeEventListener("open-epub-toc", handleOpenToc);
       window.removeEventListener("open-epub-settings", handleOpenSettings);
     };
-  }, []);
+  }, [isReaderActive]);
   const [progressPercent, setProgressPercent] = useState(0);
   const [currentChapter, setCurrentChapter] = useState("");
   const selectionActiveRef = useRef(false);
@@ -731,6 +833,8 @@ export function EPUBViewer({
   const activeLiveSearchCfiRef = useRef<string | null>(null);
   const activePersistedHighlightsRef = useRef<string[]>([]);
   const handleEPUBKeyDownRef = useRef<any>(null);
+  const handlePrevPageRef = useRef<() => void>(() => {});
+  const handleNextPageRef = useRef<() => void>(() => {});
 
   // Sync state
   const syncSegmentsRef = useRef<SyncSegment[]>([]);
@@ -746,6 +850,8 @@ export function EPUBViewer({
   appearanceRef.current = appearance;
   const themeRef = useRef(theme);
   const { t } = useI18n();
+  const genericImageLabelRef = useRef(t("viewer.genericImageDescription"));
+  genericImageLabelRef.current = t("viewer.genericImageDescription");
   const { settings, updateSettings } = useSettingsStore();
   const settingsRef = useRef(settings);
   useEffect(() => {
@@ -818,32 +924,43 @@ export function EPUBViewer({
     }
   }, [documentId]);
 
+  const docRef = useRef(doc);
+  docRef.current = doc;
+
   const loadReadingPosition = useCallback(async (): Promise<string | null> => {
     if (!documentId) return null;
 
-    // First check localStorage (always available, fast)
+    // Fast path: check already-hydrated doc prop and localStorage synchronously
+    // so initial display never blocks on a redundant getDocumentAuto IPC.
+    const propCfi = docRef.current?.currentCfi || (docRef.current as any)?.current_cfi;
+    if (propCfi) {
+      return propCfi;
+    }
+
     const localCfi = localStorage.getItem(`epub-position-${documentId}`);
+    if (localCfi) {
+      return localCfi;
+    }
 
-    try {
-      const doc = await getDocumentAuto(documentId);
-      const remoteCfi = doc?.current_cfi || doc?.currentCfi;
-
-      // Prefer remote if available and newer, otherwise use local
-      if (remoteCfi) {
-        return remoteCfi;
-      }
-      if (localCfi) {
-        return localCfi;
-      }
-    } catch {
-      // API failed - use localStorage as fallback
-      console.warn("EPUBViewer: Failed to load position from backend, using localStorage");
-      if (localCfi) {
-        return localCfi;
+    // Only query backend if caller didn't supply a hydrated doc object.
+    if (!docRef.current) {
+      try {
+        const fetched = await getDocumentAuto(documentId);
+        const remoteCfi = fetched?.current_cfi || fetched?.currentCfi;
+        if (remoteCfi) {
+          return remoteCfi;
+        }
+      } catch {
+        console.warn("EPUBViewer: Failed to load position from backend");
       }
     }
     return null;
   }, [documentId]);
+
+  useSessionCheckpoint(async () => {
+    const cfi = renditionRef.current?.currentLocation?.()?.start?.cfi;
+    if (cfi) await saveReadingPosition(cfi);
+  });
 
   const loadReadingPositionRef = useRef(loadReadingPosition);
   loadReadingPositionRef.current = loadReadingPosition;
@@ -1050,7 +1167,7 @@ export function EPUBViewer({
         display: block !important;
         flex-shrink: 1 !important;
       }
-      ${themeRef.current?.material?.kind === 'paper' ? '' : `body *:not(.epub-persisted-highlight):not(.epub-search-highlight):not(.epub-search-highlight-active):not(.epub-sync-highlight) {
+      ${themeRef.current?.material?.kind === 'paper' ? '' : `body *:not(.epub-persisted-highlight):not(.epub-search-highlight):not(.epub-search-highlight-active):not(.epub-sync-highlight):not(.tts-word-highlight):not(.tts-chunk-highlight):not(.audiobook-sync-word):not([data-study-decoration]):not([data-study-decoration] *) {
         color: ${textColor} !important;
         background-color: transparent !important;
       }` }
@@ -1165,7 +1282,7 @@ export function EPUBViewer({
         -moz-osx-font-smoothing: grayscale !important;
       }
       ${isTransparentTheme ? `
-      body *:not(.epub-persisted-highlight):not(.epub-search-highlight):not(.epub-search-highlight-active):not(.epub-sync-highlight) {
+      body *:not(.epub-persisted-highlight):not(.epub-search-highlight):not(.epub-search-highlight-active):not(.epub-sync-highlight):not(.tts-word-highlight):not(.tts-chunk-highlight):not(.audiobook-sync-word) {
         background-color: transparent !important;
         background-image: none !important;
       }
@@ -1482,9 +1599,11 @@ export function EPUBViewer({
     let bookDestroyed = false;
     let locationsSettled = true; // tracks whether background locations.generate() has settled
     let destroyBookWhenLocationsSettled = false;
+    let locationsScheduleCancel: (() => void) | null = null;
     let savePositionTimer: ReturnType<typeof setTimeout> | null = null;
     let retryCount = 0;
     const maxRetries = 10;
+    const attachedImageDocuments = new WeakSet<globalThis.Document>();
 
     const destroyBookInstance = () => {
       if (!bookInstance || bookDestroyed) return;
@@ -1519,8 +1638,9 @@ export function EPUBViewer({
         // type inference treats our query-backed stream URL as a directory on
         // Android and otherwise requests `/epub/META-INF/container.xml`
         // instead of fetching the ZIP bytes from `/epub/book.epub`.
+        const openAs = fileUrl?.includes("/epub-entries/") ? "directory" : "epub";
         const epubBook = fileUrl
-          ? ePub(fileUrl, { openAs: "epub" })
+          ? ePub(fileUrl, { openAs })
           : ePub(fileData!.slice().buffer);
         bookInstance = epubBook;
         setBook(epubBook);
@@ -1539,6 +1659,12 @@ export function EPUBViewer({
         epubDiag("ready", { bookReadySettled });
 
         if (!mounted) return;
+
+        if (openAs === "directory") {
+          (epubBook.spine as any)?.hooks?.content?.register?.((doc: globalThis.Document, section: any) => {
+            resolveEpubSectionResourceUrls(doc, section?.url);
+          });
+        }
 
         // Safe monkey-patch for epubjs Section.prototype.destroy race condition:
         // When a rendition is destroyed during a pending section fetch/load, epubjs
@@ -1604,28 +1730,35 @@ export function EPUBViewer({
           console.warn("EPUBViewer: Failed to apply Queue.dequeue patch", e);
         }
 
-        const tocData = await epubBook.loaded.navigation;
-        
-        let filteredToc = tocData.toc;
-        const startIdx = metadataRef.current?.chunkStartSpineIndex;
-        const endIdx = metadataRef.current?.chunkEndSpineIndex;
-        if (startIdx !== undefined || endIdx !== undefined) {
-          try {
-            await epubBook.loaded.spine;
-            filteredToc = filterTocItems(tocData.toc, epubBook, startIdx, endIdx);
-          } catch (e) {
-            console.warn("EPUBViewer: Failed to filter TOC items:", e);
-          }
-        }
-
-        setToc(filteredToc);
-        tocRef.current = filteredToc;
-        onLoadRef.current?.(filteredToc);
-        if (documentId) {
-          try {
-            useDocumentOutlineStore.getState().setOutline(documentId, { epubToc: filteredToc });
-          } catch {}
-        }
+        // Load TOC/navigation concurrently so initial chapter rendering never
+        // waits on nav.xhtml / toc.ncx parsing.
+        void Promise.resolve(epubBook.loaded.navigation)
+          .then(async (tocData: any) => {
+            if (!mounted || !tocData) return;
+            let filteredToc = tocData.toc;
+            const startIdx = metadataRef.current?.chunkStartSpineIndex;
+            const endIdx = metadataRef.current?.chunkEndSpineIndex;
+            if (startIdx !== undefined || endIdx !== undefined) {
+              try {
+                await epubBook.loaded.spine;
+                filteredToc = filterTocItems(tocData.toc, epubBook, startIdx, endIdx);
+              } catch (e) {
+                console.warn("EPUBViewer: Failed to filter TOC items:", e);
+              }
+            }
+            if (!mounted) return;
+            setToc(filteredToc);
+            tocRef.current = filteredToc;
+            onLoadRef.current?.(filteredToc);
+            if (documentId) {
+              try {
+                useDocumentOutlineStore.getState().setOutline(documentId, { epubToc: filteredToc });
+              } catch {}
+            }
+          })
+          .catch((e: unknown) => {
+            console.warn("EPUBViewer: Failed to load TOC navigation:", e);
+          });
 
         const initializeRendition = async (): Promise<boolean> => {
           if (!mounted) return false;
@@ -1663,7 +1796,7 @@ export function EPUBViewer({
             height: "100%",
             spread: "none",
             flow: preferPaginated ? "paginated" : "scrolled",
-            allowScriptedContent: true,
+            allowScriptedContent: false,
             manager: preferPaginated ? "default" : "continuous",
           });
 
@@ -1728,15 +1861,50 @@ export function EPUBViewer({
                 range.setEnd(end.node, end.offset);
                 return section.cfiFromRange(range);
               },
+              cfiForDomRange: (range) => section.cfiFromRange(range),
             })),
             currentSpineIndex: () => Number((rendition.currentLocation?.() as any)?.start?.index ?? 0),
             currentCfi: () => String((rendition.currentLocation?.() as any)?.start?.cfi ?? "") || null,
             currentWindow: () => (rendition.getContents?.() as any)?.[0]?.window ?? null,
             reveal: async (cfi: string, signal?: AbortSignal) => {
               if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-              await rendition.display(cfi);
+              const ticket = owner.beginToc();
+              const cancel = () => { if (owner.owns(ticket)) owner.userScroll(); };
+              signal?.addEventListener("abort", cancel, { once: true });
+              try {
+                await rendition.display(cfi);
+              } finally {
+                signal?.removeEventListener("abort", cancel);
+                if (owner.settle(ticket)) resizeGuard.flush(cfi);
+              }
               if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
             },
+            alignReadingStart: (range) => {
+              const manager = (rendition as unknown as { manager?: {
+                container?: HTMLElement; isPaginated?: boolean;
+                scrollTo?: (left: number, top: number, silent: boolean) => void;
+              } }).manager;
+              const frame = range.startContainer.ownerDocument?.defaultView?.frameElement;
+              const container = manager?.container;
+              const first = Array.from(range.getClientRects()).find((rect) => rect.width > 0 && rect.height > 0);
+              if (!frame || !container || !first || manager?.isPaginated) return;
+              const delta = frame.getBoundingClientRect().top + first.top - container.getBoundingClientRect().top;
+              const top = Math.max(0, Math.min(container.scrollTop + delta - 18, container.scrollHeight - container.clientHeight));
+              manager?.scrollTo?.(container.scrollLeft, top, true);
+            },
+            bookRangeFromCfi: async (cfi) => {
+              try { return await epubBook.getRange(cfi); } catch { return null; }
+            },
+            renderedSections: () => (rendition.getContents() as unknown as Array<{
+              sectionIndex?: number;
+              section?: { index?: number };
+              document: globalThis.Document;
+            }>).flatMap((contents) => {
+              const idx = Number(contents.section?.index ?? contents.sectionIndex ?? -1);
+              return contents.document?.body && idx >= 0
+                ? [{ spineIndex: idx, root: contents.document.body }]
+                : [];
+            }),
             rangeFromCfi: (cfi: string) => {
               try { return rendition.getRange?.(cfi) ?? null; } catch { return null; }
             },
@@ -1756,8 +1924,6 @@ export function EPUBViewer({
 
           // Inject global styles to override EPUB internal styles
           rendition.hooks.content.register((contents: any) => {
-            vimRuntimeListeners.forEach((listener) => listener({ kind: "content", spineIndex: contents.section?.index }));
-
             // Ensure epub.js's insertRule-based theming cannot crash on this
             // Contents instance (Android WebView sheet race) — see
             // patchContentsInsertRuleGuard. Installed before any destructive
@@ -1772,6 +1938,17 @@ export function EPUBViewer({
             if (contents.document?.body && spineIndex >= 0 && href) {
               contents.document.body.dataset.epubSpineIndex = String(spineIndex);
               contents.document.body.dataset.epubHref = href;
+            }
+
+            const imageDocument = contents.document as globalThis.Document | undefined;
+            if (imageDocument?.body && !attachedImageDocuments.has(imageDocument)) {
+              attachedImageDocuments.add(imageDocument);
+              annotationMenuDetachers.push(attachEmbeddedImageViewer({
+                root: imageDocument,
+                genericLabel: () => genericImageLabelRef.current,
+                open: (image) => onImageOpenRef.current?.(image),
+                suppressReaderGestures: true,
+              }));
             }
 
             // Install Plethora's theme layers FIRST so cleanup can never
@@ -1794,7 +1971,7 @@ export function EPUBViewer({
               link.remove(); // Completely remove the stylesheet element
             });
 
-            const styleTags = contents.document.querySelectorAll('style:not(#epub-override-styles):not([id^="epubjs-inserted-css-"])');
+            const styleTags = contents.document.querySelectorAll('style:not(#epub-override-styles):not([id^="epubjs-inserted-css-"]):not([data-study-decoration])');
             styleTags.forEach((tag: any) => {
               tag.remove();
             });
@@ -1817,6 +1994,9 @@ export function EPUBViewer({
             // TEMPORARY diagnostics (fix-mobile-epub-theme-regression task 1.2).
             }
             wrapEpubTables(contents?.document);
+            vimRuntimeListeners.forEach((listener) =>
+              listener({ kind: "content", spineIndex: spineIndex >= 0 ? spineIndex : contents.section?.index }),
+            );
             epubDiag("content hook", {
               spineIndex: contents.section?.index,
               override: !!contents.document.getElementById("epub-override-styles"),
@@ -2133,6 +2313,11 @@ export function EPUBViewer({
               /* parent unreachable — ignore */
             }
 
+            const markReadingInteraction = () => window.dispatchEvent(new Event("reader-interaction"));
+            for (const event of ["pointerdown", "wheel", "keydown", "touchstart"]) {
+              contents.window.addEventListener(event, markReadingInteraction, { passive: true });
+            }
+
             // Key events inside the EPUB iframe don't reliably reach the parent window.
             // Bind Cmd/Ctrl+K here so the command palette always opens while reading.
             contents.window.addEventListener("keydown", handleCommandPaletteHotkey, true);
@@ -2170,6 +2355,16 @@ export function EPUBViewer({
             // forwarders below. `rendered` can fire repeatedly for the same iframe
             // window, so the shared helper attaches at most once per window.
             attachInterfaceZoomToWindow(contents.window);
+            attachMouseNavigationToWindow(contents.window);
+            if (!(contents.window as Window & { __plethoraEpubWheelAttached?: boolean }).__plethoraEpubWheelAttached) {
+              (contents.window as Window & { __plethoraEpubWheelAttached?: boolean }).__plethoraEpubWheelAttached = true;
+              const handleIframeHorizontalWheel = createHorizontalWheelPageTurner({
+                onPrev: () => handlePrevPageRef.current(),
+                onNext: () => handleNextPageRef.current(),
+                canConsumeNativeScroll: (event) => canElementScrollHorizontally(event.target, event.deltaX, contents.document?.documentElement),
+              });
+              contents.window.addEventListener("wheel", handleIframeHorizontalWheel, { passive: false });
+            }
             contents.window.addEventListener("keydown", (e: KeyboardEvent) => {
               if (handleEPUBKeyDownRef.current) {
                 handleEPUBKeyDownRef.current(e);
@@ -2178,20 +2373,18 @@ export function EPUBViewer({
             
             // Auto-focus the iframe window to enable immediate keyboard navigation.
             //
-            // Never steal focus from a field the user is typing in: showing the
-            // on-screen keyboard resizes the viewport, which makes epub.js
-            // re-render and re-run this — so without the guard, tapping any
-            // input layered over the reader (the selection sheet's question box,
-            // search, a dialog) focused it, opened the keyboard, and then had
-            // focus yanked back 150ms later, closing the keyboard again.
+            // A delayed focus can scroll to a preloaded frame during a
+            // guided jump or steal focus from controls outside the book.
             try {
               setTimeout(() => {
+                if (!autoFocusContentRef.current) return;
                 const active = document.activeElement as HTMLElement | null;
                 if (
                   active &&
                   (active.tagName === "INPUT" ||
                     active.tagName === "TEXTAREA" ||
-                    active.isContentEditable)
+                    active.isContentEditable ||
+                    active.closest('[role="menu"], [aria-haspopup="menu"][aria-expanded="true"]'))
                 ) {
                   return;
                 }
@@ -2216,6 +2409,9 @@ export function EPUBViewer({
             // reader is allowed to become visible. Fallback release for the
             // readiness gate — never a timeout.
             if (mounted) setInitialContentThemed(true);
+            vimRuntimeListeners.forEach((listener) =>
+              listener({ kind: "geometry", spineIndex: _section?.index }),
+            );
             epubDiag("rendered", { spineIndex: _section?.index });
           });
 
@@ -2277,19 +2473,16 @@ export function EPUBViewer({
                     onContextTextChangeRef.current?.(text);
                   }
                   // Section-structured variant for the anchored speech index:
-                  // one entry per mounted spine item, same extraction rules.
+                  // each mounted spine item owns its text and word offsets.
                   if (onSpeechSectionsChangeRef.current && mounted) {
-                    const sections = contents
-                      .map((content: any, i: number) => ({
-                        spineIndex:
-                          Number(content?.sectionIndex ?? content?.section?.index ?? i) || i,
-                        href: String(content?.section?.href ?? ""),
-                        text: String(sectionTexts[i] ?? ""),
-                      }))
-                      .filter((section: { text: string }) => section.text.length > 0);
-                    if (sections.length > 0) {
-                      onSpeechSectionsChangeRef.current?.(sections);
-                    }
+                    const sections = contents.flatMap((content, i) => {
+                      const body = content?.document?.body;
+                      if (!body) return [];
+                      const spineIndex = Number(body.dataset.epubSpineIndex ?? content.sectionIndex ?? i);
+                      const href = body.dataset.epubHref ?? content.section?.href ?? "";
+                      return [buildEpubSpeechSection(body, spineIndex, href)];
+                    });
+                    onSpeechSectionsChangeRef.current(sections.filter((section) => section.input.text));
                   }
                 }
               } catch (err) {
@@ -2351,25 +2544,80 @@ export function EPUBViewer({
 
           if (!mounted) return true;
 
-          // Generate locations in the background to avoid blocking initial render.
-          // Tracked so the viewer does not destroy the book (which nulls
-          // Locations internals) while generation is still in flight — otherwise
-          // a queued `process()` job resolves and reads `this._locations.concat()`
-          // against undefined, throwing the epub-vendor "concat" TypeError that
-          // surfaces when the document is rated "read" mid-load on mobile.
+          // Restore cached locations synchronously when available, or defer
+          // generation until idle after initial paint so we never scan every
+          // chapter during document open.
           const locationChunkSize = isMobile ? 800 : 1200;
-          locationsSettled = false;
-          void epubBook.locations.generate(locationChunkSize).then(
-            () => {
-              locationsSettled = true;
-              if (destroyBookWhenLocationsSettled) destroyBookInstance();
-            },
-            (err: unknown) => {
-              locationsSettled = true;
-              if (destroyBookWhenLocationsSettled) destroyBookInstance();
-              console.warn("EPUBViewer: Failed to generate locations:", err);
-            },
-          );
+          const locationsCacheKey = documentId
+            ? `epub-locations:${documentId}:${locationChunkSize}`
+            : null;
+          let restoredFromCache = false;
+          if (locationsCacheKey && typeof epubBook.locations?.load === "function") {
+            try {
+              const cachedLocations = localStorage.getItem(locationsCacheKey);
+              if (cachedLocations) {
+                epubBook.locations.load(cachedLocations);
+                restoredFromCache = true;
+              }
+            } catch {
+              // Ignore corrupted cache and regenerate in idle time.
+            }
+          }
+
+          if (!restoredFromCache && typeof epubBook.locations?.generate === "function") {
+            const startLocationsGeneration = () => {
+              locationsScheduleCancel = null;
+              if (!mounted) return;
+              locationsSettled = false;
+              void epubBook.locations.generate(locationChunkSize).then(
+                () => {
+                  locationsSettled = true;
+                  if (locationsCacheKey && typeof epubBook.locations?.save === "function") {
+                    try {
+                      const serialized = epubBook.locations.save();
+                      if (typeof serialized === "string" && serialized.length > 0) {
+                        localStorage.setItem(locationsCacheKey, serialized);
+                      }
+                    } catch {
+                      // Evict older epub-locations entries on quota overflow and retry once.
+                      try {
+                        for (let i = localStorage.length - 1; i >= 0; i--) {
+                          const k = localStorage.key(i);
+                          if (k && k.startsWith("epub-locations:") && k !== locationsCacheKey) {
+                            localStorage.removeItem(k);
+                          }
+                        }
+                        const serialized = epubBook.locations.save();
+                        if (typeof serialized === "string" && serialized.length > 0) {
+                          localStorage.setItem(locationsCacheKey, serialized);
+                        }
+                      } catch {
+                        // Ignore storage quota errors
+                      }
+                    }
+                  }
+                  if (destroyBookWhenLocationsSettled) destroyBookInstance();
+                },
+                (err: unknown) => {
+                  locationsSettled = true;
+                  if (destroyBookWhenLocationsSettled) destroyBookInstance();
+                  console.warn("EPUBViewer: Failed to generate locations:", err);
+                },
+              );
+            };
+
+            const ric = (window as any).requestIdleCallback as
+              | ((cb: () => void, opts?: { timeout: number }) => number)
+              | undefined;
+            const cic = (window as any).cancelIdleCallback as ((id: number) => void) | undefined;
+            if (typeof ric === "function" && typeof cic === "function") {
+              const idleId = ric(startLocationsGeneration, { timeout: 2000 });
+              locationsScheduleCancel = () => cic(idleId);
+            } else {
+              const timerId = window.setTimeout(startLocationsGeneration, 1200);
+              locationsScheduleCancel = () => window.clearTimeout(timerId);
+            }
+          }
 
           const updateProgress = (location: any) => {
             if (!location || !location.start || !epubBook.locations) return;
@@ -2533,6 +2781,8 @@ export function EPUBViewer({
 
     return () => {
       mounted = false;
+      locationsScheduleCancel?.();
+      locationsScheduleCancel = null;
       for (const detach of annotationMenuDetachers) detach();
       // V2: book close ends the reading context — detach iframe bridges and
       // invalidate (aborts in-flight selection actions, clears stale CFI refs).
@@ -3037,7 +3287,7 @@ export function EPUBViewer({
   };
 
   useEffect(() => {
-    if (!embedded) return;
+    if (!embedded || !isReaderActive) return;
     const previousPage = () => handlePrevPage();
     const nextPage = () => handleNextPage();
     window.addEventListener("plethora-epub-previous-page", previousPage);
@@ -3046,7 +3296,7 @@ export function EPUBViewer({
       window.removeEventListener("plethora-epub-previous-page", previousPage);
       window.removeEventListener("plethora-epub-next-page", nextPage);
     };
-  }, [embedded, rendition, metadata]);
+  }, [embedded, rendition, metadata, isReaderActive]);
 
   // Watch for TTS chapter advance signal
   const chapterSignalRef = useRef(advanceChapterSignal);
@@ -3504,10 +3754,20 @@ export function EPUBViewer({
     handleEPUBKeyDownRef.current = handleEPUBKeyDown;
   }, [handleEPUBKeyDown]);
 
+  handlePrevPageRef.current = handlePrevPage;
+  handleNextPageRef.current = handleNextPage;
+
   useEffect(() => {
+    if (!isReaderActive) return;
     if (isMobile && (!settings.interface.volumeRockerScroll || settings.interface.volumeRockerScroll === "none")) {
       return;
     }
+
+    const handleHorizontalWheel = createHorizontalWheelPageTurner({
+      onPrev: () => handlePrevPageRef.current(),
+      onNext: () => handleNextPageRef.current(),
+      canConsumeNativeScroll: (event) => canElementScrollHorizontally(event.target, event.deltaX, viewerRef.current),
+    });
 
     const handleWheel = (e: WheelEvent) => {
       // Ctrl/Cmd + Scroll to change font size
@@ -3518,7 +3778,10 @@ export function EPUBViewer({
         } else {
           decreaseFontSize();
         }
+        return;
       }
+
+      handleHorizontalWheel(e);
     };
 
     window.addEventListener("keydown", handleEPUBKeyDown);
@@ -3533,7 +3796,7 @@ export function EPUBViewer({
         viewerElement.removeEventListener("wheel", handleWheel);
       }
     };
-  }, [handleEPUBKeyDown, decreaseFontSize, increaseFontSize, isMobile, settings.interface.volumeRockerScroll]);
+  }, [handleEPUBKeyDown, decreaseFontSize, increaseFontSize, isMobile, isReaderActive, settings.interface.volumeRockerScroll]);
 
   const handleReaderTap = (event: MouseEvent<HTMLDivElement>) => {
     if (!isMobile) return;
@@ -3727,12 +3990,13 @@ export function EPUBViewer({
           {/* Mobile chrome - Top Bar */}
           <div
             className={cn(
-              "absolute left-0 right-0 top-0 z-40 transition-all duration-300",
+              "z-40 transition-all duration-300",
+              readingToolbarAction && chromeVisible ? "relative shrink-0" : "absolute left-0 right-0 top-0",
               chromeVisible ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-full pointer-events-none"
             )}
           >
               <div className="mx-3 mt-3 rounded-2xl bg-background/95 backdrop-blur border border-border shadow-lg">
-                <div className="flex items-center justify-between px-4 py-3">
+                <div className={cn("flex items-center justify-between px-4 py-3", readingToolbarAction && "max-sm:px-2")}>
                   <div className="flex items-center gap-2 min-w-0 flex-1 mr-2">
                     {onBack && !embedded && (
                       <button
@@ -3753,7 +4017,10 @@ export function EPUBViewer({
                     </div>
                   </div>
                   <div className="flex items-center gap-2 flex-shrink-0">
-                    <span className="text-xs text-muted-foreground">{progressPercent}%</span>
+                    {chromeVisible && readingToolbarAction}
+                    <span className={cn("text-xs text-muted-foreground", readingToolbarAction && "hidden sm:inline")}>
+                      {progressPercent}%
+                    </span>
                     <button
                       type="button"
                       data-chrome-control="true"

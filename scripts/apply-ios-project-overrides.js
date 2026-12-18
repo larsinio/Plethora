@@ -237,7 +237,7 @@ export function updateProjectYml(yml, { version, overrides, buildNumber }) {
       );
     }
 
-    const stanza = buildExtensionTargetStanza(ext, version);
+    const stanza = buildExtensionTargetStanza(ext, version, buildNumber);
     const before = out;
     if (out.includes(EXT_TARGET_BEGIN)) {
       const re = new RegExp(
@@ -271,7 +271,7 @@ function buildExtensionDependency(ext) {
   ].join("\n");
 }
 
-function buildExtensionTargetStanza(ext, version) {
+function buildExtensionTargetStanza(ext, version, buildNumber) {
   const targetName = ext.targetName;
   const bundleId = `${DEFAULTS.bundleId}.${ext.bundleIdSuffix ?? "share"}`;
   const deploymentTarget = ext.deploymentTarget ?? DEFAULTS.deploymentTarget;
@@ -297,7 +297,7 @@ function buildExtensionTargetStanza(ext, version) {
     `        PRODUCT_BUNDLE_IDENTIFIER: ${bundleId}`,
     `        TARGETED_DEVICE_FAMILY: "${DEFAULTS.deviceFamilies}"`,
     `        IPHONEOS_DEPLOYMENT_TARGET: ${deploymentTarget}`,
-    `        CURRENT_PROJECT_VERSION: ${ext.version ?? version}`,
+    `        CURRENT_PROJECT_VERSION: ${buildNumber ?? ext.version ?? version}`,
     `        SKIP_INSTALL: YES`,
     EXT_TARGET_END,
     "",
@@ -341,9 +341,13 @@ export function updateInfoPlist(plist, { version, purposeStrings, buildNumber })
       .join("");
     const placeholderRe = new RegExp(`\\t<!-- ${escapeRegExp(TODO_C_MARKER)}[^>]*-->\\n`);
     let next = out.replace(placeholderRe, "");
-    if (!entries.split("\t<key>").slice(1).every((e) => out.includes(e.slice(0, e.indexOf("</key>"))))) {
-      next = next.replace(/\n<\/dict>\n<\/plist>/, `\n${entries}</dict>\n</plist>`);
+    // Replace every managed key, including duplicates from older generators.
+    for (const key of [...Object.keys(purposeStrings), "NSHealthShareUsageDescription"]) {
+      const pair = new RegExp(`[ \\t]*<key>${escapeRegExp(key)}</key>\\s*<string>[^<]*</string>[ \\t]*\\r?\\n?`, "g");
+      next = next.replace(pair, "");
     }
+    if (!/\n<\/dict>\s*<\/plist>/.test(next)) throw new Error("Missing Info.plist root dictionary");
+    next = next.replace(/\n<\/dict>\s*<\/plist>/, () => "\n" + entries + "</dict>\n</plist>");
     if (next !== out) {
       out = next;
       applied.push(`Info.plist: ${Object.keys(purposeStrings).length} purpose string(s) from privacy-manifest.json`);
@@ -374,7 +378,7 @@ export function updateInfoPlist(plist, { version, purposeStrings, buildNumber })
 
 /* ── Entitlements ────────────────────────────────────────────────────────── */
 
-export function updateEntitlements(entitlements, { appGroup }) {
+export function updateEntitlements(entitlements, { appGroup, healthkitEntitlements = null }) {
   let out = entitlements;
   const applied = [];
 
@@ -407,6 +411,16 @@ export function updateEntitlements(entitlements, { appGroup }) {
       );
       applied.push("entitlements: TODO-E placeholder");
     }
+  }
+
+  if (healthkitEntitlements?.enabled === true && !/<key>com\.apple\.developer\.healthkit<\/key>/.test(out)) {
+    const hkBlock = `\t<key>com.apple.developer.healthkit</key>\n\t<true/>\n\t<key>com.apple.developer.healthkit.access</key>\n\t<array/>\n`;
+    if (/<dict\/>/.test(out)) {
+      out = out.replace(/<dict\/>/, `<dict>\n${hkBlock}</dict>`);
+    } else if (/<\/dict>/.test(out)) {
+      out = out.replace(/(\t?<\/dict>)/, `${hkBlock}$1`);
+    }
+    applied.push("entitlements: HealthKit enabled");
   }
 
   if (out === entitlements) return { out, applied: [] };
@@ -465,6 +479,7 @@ export function applyIosProjectOverrides({
 
   const privacyManifest = readOptionalJson(join(overridesDir, "privacy-manifest.json"));
   const shareExtension = readOptionalJson(join(overridesDir, "share-extension.target.json"));
+  const healthkitEntitlements = readOptionalJson(join(overridesDir, "healthkit.entitlements.json"));
   const version = readMarketingVersion(tauriConfPath);
 
   // 1. project.yml
@@ -475,14 +490,16 @@ export function applyIosProjectOverrides({
   // 2. Info.plist
   const infoPlistPath = join(appleDir, "plethora-tauri_iOS", "Info.plist");
   const purposeStrings = privacyManifest?.purposeStrings ?? null;
+  if (purposeStrings && !healthkitEntitlements?.enabled) delete purposeStrings.NSHealthShareUsageDescription;
   const plist = updateInfoPlist(readText(infoPlistPath), { version, purposeStrings, buildNumber });
   writeTextIfChanged(infoPlistPath, plist.out, changes, "Info.plist: updated");
   changes.push(...plist.applied);
 
-  // 3. Entitlements (main app; minimal unless E's App Group data exists)
+  // 3. Entitlements (main app; minimal unless E's App Group or enabled HealthKit exists)
   const entitlementsPath = join(appleDir, "plethora-tauri_iOS", "plethora-tauri_iOS.entitlements");
   const ent = updateEntitlements(readText(entitlementsPath), {
     appGroup: shareExtension?.appGroup ?? null,
+    healthkitEntitlements,
   });
   writeTextIfChanged(entitlementsPath, ent.out, changes, "entitlements: updated");
   changes.push(...ent.applied);

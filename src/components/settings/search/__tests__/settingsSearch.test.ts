@@ -93,9 +93,10 @@ describe("Settings search matcher", () => {
   });
 
   it("finds everyday aliases", () => {
+    const mobile = desktop({ platform: "android" });
     expect(idsFor("bigger text")).toContain("appearance.fontSize");
-    expect(idsFor("volume buttons")).toContain("appearance.volumeRocker");
-    expect(idsFor("vibration")).toContain("general.hapticsEnabled");
+    expect(idsFor("volume buttons", "en", mobile)).toContain("appearance.volumeRocker");
+    expect(idsFor("vibration", "en", mobile)).toContain("general.hapticsEnabled");
     expect(idsFor("dark mode")).toContain("appearance.theme");
     expect(idsFor("speech to text")).toContain("audioTranscription.models");
     // Remote passage-scoring consent is a separate destination from the
@@ -107,6 +108,13 @@ describe("Settings search matcher", () => {
     expect(idsFor("tts")).toContain("tts.enabled");
     expect(idsFor("session suggestions")).toContain("ai.sessionLearningSuggestions");
     expect(idsFor("recording flashcards")).toContain("ai.sessionLearningSuggestions");
+  });
+
+  it("finds the saved image-theme motion control by GIF and animation terms", () => {
+    const entry = findSettingsSearchEntry("appearance.imageThemeAnimation");
+    expect(entry?.targetId).toBe("appearance.imageThemeAnimation");
+    expect(idsFor("GIF animation")[0]).toBe("appearance.imageThemeAnimation");
+    expect(idsFor("image backdrop movement")).toContain("appearance.imageThemeAnimation");
   });
 
   it("tolerates one bounded adjacent transposition but ranks exact matches first", () => {
@@ -154,9 +162,10 @@ describe("Settings search matcher", () => {
   });
 
   it("matches localized labels, aliases, and CJK text", () => {
+    const mobile = desktop({ platform: "android" });
     expect(idsFor("字体大小", "zh")).toContain("appearance.fontSize");
     expect(idsFor("深色模式", "zh")).toContain("appearance.theme");
-    expect(idsFor("振动", "zh")).toContain("general.hapticsEnabled");
+    expect(idsFor("振动", "zh", mobile)).toContain("general.hapticsEnabled");
     expect(idsFor("语音转文字", "zh")).toContain("audioTranscription.models");
     expect(idsFor("índice", "es").length).toBeGreaterThanOrEqual(0);
     expect(idsFor("Einstellungen", "de").length).toBeGreaterThanOrEqual(0);
@@ -175,8 +184,9 @@ describe("Settings search matcher", () => {
   );
 
   it("keeps English fallback terms searchable in non-English interfaces", () => {
+    const mobile = desktop({ platform: "android" });
     expect(idsFor("font size", "zh")).toContain("appearance.fontSize");
-    expect(idsFor("volume buttons", "ja")).toContain("appearance.volumeRocker");
+    expect(idsFor("volume buttons", "ja", mobile)).toContain("appearance.volumeRocker");
     expect(idsFor("tts", "de")).toContain("tts.enabled");
   });
 
@@ -237,6 +247,13 @@ describe("Settings search matcher", () => {
     expect(idsFor("obsidian", "en", availability)).toContain("integrations.obsidian");
   });
 
+  it("retains deletion and export for existing sessions when registration closes", () => {
+    const availability = desktop({ cloudAvailable: false, existingAccount: true });
+    expect(idsFor("delete account", "en", availability)).toContain("privacy.deleteAccount");
+    expect(idsFor("export cloud data", "en", availability)).toContain("privacy.exportCloudData");
+    expect(idsFor("subscription", "en", availability)).not.toContain("account.profile");
+  });
+
   it("shows account and cloud destinations when Plethora Cloud is available", () => {
     const availability = desktop({ cloudAvailable: true });
     expect(idsFor("subscription", "en", availability)).toContain("account.profile");
@@ -249,6 +266,12 @@ describe("Settings search matcher", () => {
     expect(idsFor("browser extension", "en", ios)).not.toContain("integrations.browserExtension");
     expect(idsFor("notebooklm", "en", ios)).not.toContain("integrations.notebooklm");
     expect(idsFor("android voice", "en", ios)).not.toContain("tts.androidModels");
+
+    // Mobile-only settings must not appear on desktop
+    expect(idsFor("volume buttons")).not.toContain("appearance.volumeRocker");
+    expect(idsFor("vibration")).not.toContain("general.hapticsEnabled");
+    expect(idsFor("haptic")).not.toContain("general.haptics");
+    expect(idsFor("mobile charging")).not.toContain("settings.podcast.mobile_charging_only");
   });
 
   it("keeps recoverable setup destinations available", () => {
@@ -322,4 +345,10 @@ describe("Settings search catalog integrity", () => {
     expect(isSettingsSearchEntryAvailable(account, { ...snapshot, cloudAvailable: false })).toBe(false);
     expect(isSettingsSearchEntryAvailable(account, { ...snapshot, cloudAvailable: true })).toBe(true);
   });
+});
+
+it("finds separate guided session budget, inactivity, and per-profile timing settings", () => {
+  expect(idsFor("start learning time budget")).toContain("learning.guidedSession.budget");
+  expect(idsFor("inactivity threshold")).toContain("learning.guidedSession.inactivity");
+  expect(idsFor("free exploration timing policy")).toContain("learning.guidedSession.policy.free_exploration");
 });

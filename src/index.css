@@ -1008,10 +1008,13 @@
     pointer-events: none;
   }
 
-  /* Scenic animated themes paint on a fixed canvas behind the shell. */
+  /* Scenic animated themes and image-backed themes paint behind the shell. */
   :root[data-theme-animation] body,
   :root[data-theme-animation] #root,
-  :root[data-theme-animation] .adaptive-shell-root {
+  :root[data-theme-animation] .adaptive-shell-root,
+  :root[data-theme-image-backdrop="true"] body,
+  :root[data-theme-image-backdrop="true"] #root,
+  :root[data-theme-image-backdrop="true"] .adaptive-shell-root {
     background: transparent !important;
     background-color: transparent !important;
   }
@@ -1027,15 +1030,96 @@
   :root[data-theme-animation="jellyfish"] .app-shell,
   :root[data-theme-animation="jellyfish"] .bg-background:not(.app-shell),
   :root[data-theme-animation="jellyfish"] .main-content,
-  :root[data-theme-animation="jellyfish"] .bg-cream {
+  :root[data-theme-animation="jellyfish"] .bg-cream,
+  :root[data-theme-image-backdrop="true"] .app-shell,
+  :root[data-theme-image-backdrop="true"] .bg-background:not(.app-shell),
+  :root[data-theme-image-backdrop="true"] .main-content,
+  :root[data-theme-image-backdrop="true"] .bg-cream {
     background: transparent !important;
     background-color: transparent !important;
+  }
+
+  :root[data-theme-image-backdrop="true"] .bg-card {
+    background-color: rgba(var(--theme-card-rgb), var(--theme-surface-opacity, 0.78)) !important;
+    backdrop-filter: blur(14px) saturate(1.2);
+    -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  }
+
+  :root[data-theme-image-backdrop="true"] .bg-sidebar,
+  :root[data-theme-image-backdrop="true"] aside {
+    background-color: rgba(var(--theme-sidebar-rgb), var(--theme-surface-opacity, 0.78)) !important;
+    backdrop-filter: blur(16px) saturate(1.2);
+    -webkit-backdrop-filter: blur(16px) saturate(1.2);
+  }
+
+  :root[data-theme-image-backdrop="true"] .bg-toolbar {
+    background-color: rgba(var(--theme-toolbar-rgb), var(--theme-surface-opacity, 0.78)) !important;
+    backdrop-filter: blur(16px) saturate(1.2);
+    -webkit-backdrop-filter: blur(16px) saturate(1.2);
+  }
+
+  /* Keep semantic overlays stable while structural page surfaces stay
+     transparent so the animated image backdrop can show through. */
+  :root[data-theme-image-protected="true"] [class*="bg-background/"] {
+    background-color: var(--color-background) !important;
+    background-image: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  :root[data-theme-image-protected="true"] .bg-card,
+  :root[data-theme-image-protected="true"] [class*="bg-card/"] {
+    background-color: var(--color-card) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  :root[data-theme-image-protected="true"] .bg-sidebar,
+  :root[data-theme-image-protected="true"] [class*="bg-sidebar/"],
+  :root[data-theme-image-protected="true"] aside {
+    background-color: var(--color-sidebar) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  :root[data-theme-image-protected="true"] .bg-toolbar,
+  :root[data-theme-image-protected="true"] [class*="bg-toolbar/"] {
+    background-color: var(--color-toolbar) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  :root[data-theme-image-protected="true"] .bg-muted,
+  :root[data-theme-image-protected="true"] [class*="bg-muted/"] {
+    background-color: var(--color-muted) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  :root[data-theme-image-protected="true"] .bg-popover,
+  :root[data-theme-image-protected="true"] [class*="bg-popover/"] {
+    background-color: var(--color-popover) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
 
   .theme-backdrop-canvas {
     display: block;
     width: 100%;
     height: 100%;
+  }
+
+  .theme-image-frame-layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center;
+  }
+
+  .theme-image-frame-canvas {
+    display: block;
   }
 
   /* Safe-area insets for full-screen overlays (mobile player, transcript sheet,
@@ -2215,11 +2299,74 @@
     line-height: 1.4;
   }
 
+  /* Ensure PDF.js .page inside [data-pdf-page] sits flush at (0,0) so
+     .pdf-highlight-overlay and selection coordinates match .textLayer exactly. */
+  [data-pdf-page].pdfViewer .page {
+    margin: 0 !important;
+    border: 0 !important;
+    box-sizing: content-box;
+  }
+
   .math-expression-block {
     display: flex;
     justify-content: center;
+    max-width: 100%;
+    overflow-x: auto;
     margin: 0.75rem 0;
     text-align: center;
+  }
+
+  .assistant-markdown,
+  .prose {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .assistant-markdown ul,
+  .prose ul {
+    list-style-type: disc;
+    padding-left: 1.5rem;
+    margin: 0.5rem 0;
+  }
+
+  .assistant-markdown ul ul,
+  .prose ul ul {
+    list-style-type: circle;
+    margin: 0.25rem 0;
+  }
+
+  .assistant-markdown ol,
+  .prose ol {
+    list-style-type: decimal;
+    padding-left: 1.5rem;
+    margin: 0.5rem 0;
+  }
+
+  .assistant-markdown li,
+  .prose li {
+    margin: 0.25rem 0;
+  }
+
+  .assistant-markdown pre,
+  .prose pre {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .assistant-markdown table,
+  .prose table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .assistant-markdown .katex-display,
+  .prose .katex-display {
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
   }
 
   .math-expression .fraction {
@@ -4767,3 +4914,21 @@
 .queue-priority-editor :disabled,
 .queue-priority-editor [aria-disabled="true"] { cursor: wait; opacity: 0.6; }
 :root[data-display-mode="eink"] .queue-priority-selected { border: 2px solid currentColor; }
+
+/* Native <dialog> scroll containment and accessible validation states */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(0 0 0 / 0.52);
+  backdrop-filter: blur(2px);
+}
+.smart-feed-dialog :is(input, textarea, select):user-invalid {
+  border-color: var(--color-destructive, #dc2626);
+}
+.smart-feed-dialog :is(button, input, textarea, select):focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}

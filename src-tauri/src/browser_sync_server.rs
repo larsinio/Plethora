@@ -40,7 +40,7 @@ use crate::models::{Document, DocumentImageAsset, Extract, FileType, ItemType, L
 use crate::podcast::parser::parse_podcast_feed;
 use axum::{
     body::Body,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
@@ -169,6 +169,8 @@ pub struct ExtensionRequest {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub priority: Option<i32>,
+    #[serde(default)]
+    pub color: Option<String>,
     #[serde(default)]
     pub analysis: Option<serde_json::Value>,
     #[serde(default)]
@@ -531,11 +533,20 @@ pub async fn start_server(
         .route("/ai/process", post(handle_ai_request))
         .route("/ai/status", get(handle_ai_status))
         .route("/ai/image-occlusion", post(handle_image_occlusion_request))
+        .route("/ai/mirage-clip", post(handle_mirage_clip_request))
         .route(
             "/api/image-registry/ingest",
             post(handle_image_registry_ingest),
         )
         .route("/api/theme", get(handle_get_theme))
+        .route(
+            "/api/browser-sync/extracts",
+            get(handle_get_browser_extracts),
+        )
+        .route(
+            "/api/browser-sync/extracts/:id",
+            delete(handle_delete_browser_extract),
+        )
         .route(
             "/api/rss/feeds",
             post(handle_create_feed).get(handle_list_feeds),
@@ -1327,6 +1338,7 @@ fn normalize_browser_capture_input(
         extension_version: None,
         tags: None,
         priority: None,
+        color: None,
         analysis: None,
         fsrs_data: None,
         test: None,
@@ -1660,6 +1672,7 @@ fn spawn_browser_document_enrichment(
                         extension_version: None,
                         tags: None,
                         priority: None,
+                        color: None,
                         analysis: None,
                         fsrs_data: None,
                         test: None,
@@ -1841,39 +1854,7 @@ async fn handle_import_request(
                 });
             }
             Err(e) => {
-                warn!("Failed to import YouTube video via yt-dlp internal importer: {}. Falling back to noembed metadata fetch.", e);
-                if let Some(video_id) = crate::youtube::extract_video_id(&payload.url) {
-                    let noembed_url = format!(
-                        "https://noembed.com/embed?url=https://www.youtube.com/watch?v={}",
-                        video_id
-                    );
-                    let client = reqwest::Client::new();
-                    if let Ok(resp) = client.get(&noembed_url).send().await {
-                        if resp.status().is_success() {
-                            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                                if let Some(t) = json.get("title").and_then(|v| v.as_str()) {
-                                    if !t.trim().is_empty() {
-                                        title = t.to_string();
-                                    }
-                                }
-                                if let Some(thumb) =
-                                    json.get("thumbnail_url").and_then(|v| v.as_str())
-                                {
-                                    if !thumb.trim().is_empty() {
-                                        cover_image_url = Some(thumb.to_string());
-                                        cover_image_source = Some("youtube".to_string());
-                                    }
-                                }
-                                if let Some(auth) = json.get("author_name").and_then(|v| v.as_str())
-                                {
-                                    if !auth.trim().is_empty() {
-                                        author = Some(auth.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                return Err(crate::error::PlethoraError::Internal(e));
             }
         }
     } else {
@@ -2027,6 +2008,9 @@ async fn handle_import_request(
     };
 
     let created = state.repo.create_document(&document).await?;
+    if created.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        crate::commands::ai_learning::try_enqueue_document(&state.app_handle, &created.id);
+    }
     info!(
         "Created document for URL: {} with id: {}",
         payload.url, created.id
@@ -2339,6 +2323,8 @@ async fn handle_extract_request(
     let notes = build_extension_extract_notes(payload);
     let memory_state = extract_memory_state_from_fsrs(payload.fsrs_data.as_ref());
 
+    let clamped_priority = payload.priority.map(|p| p.clamp(1, 100));
+
     let extract = Extract {
         id: uuid::Uuid::new_v4().to_string(),
         collection_id: collection_id.clone(),
@@ -2349,7 +2335,7 @@ async fn handle_extract_request(
         page_title: Some(payload.title.clone()),
         page_number: None,
         selection_context,
-        highlight_color: None,
+        highlight_color: payload.color.clone(),
         notes,
         progressive_disclosure_level: 0,
         // Browser captures are opt-in for progressive disclosure too.
@@ -2365,8 +2351,8 @@ async fn handle_extract_request(
         review_count: 0,
         reps: 0,
         source_hash: None,
-        priority_score: 0.0,
-        priority_slider: None,
+        priority_score: clamped_priority.map(|p| p as f64).unwrap_or(0.0),
+        priority_slider: clamped_priority,
         is_dismissed: false,
         total_time_spent: None,
     };
@@ -2394,6 +2380,108 @@ async fn handle_extract_request(
         extract_id: Some(created.id),
         error: None,
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserExtractsQuery {
+    url: String,
+}
+
+async fn handle_get_browser_extracts(
+    State(state): State<ServerState>,
+    Query(query): Query<BrowserExtractsQuery>,
+) -> Response {
+    let raw_url = query.url.trim();
+    if raw_url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": "Missing url parameter" })),
+        )
+            .into_response();
+    }
+
+    let normalized_url = normalize_browser_source_url(raw_url);
+    let doc = match state.repo.find_document_by_url(&normalized_url).await {
+        Ok(Some(doc)) => Some(doc),
+        _ if normalized_url != raw_url => state
+            .repo
+            .find_document_by_url(raw_url)
+            .await
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+
+    let Some(doc) = doc else {
+        return (
+            StatusCode::OK,
+            Json(json!({ "success": true, "document_id": null, "extracts": [] })),
+        )
+            .into_response();
+    };
+
+    match state.repo.list_extracts_by_document(&doc.id).await {
+        Ok(extracts) => {
+            let items: Vec<serde_json::Value> = extracts
+                .into_iter()
+                .filter(|e| !e.is_dismissed)
+                .map(|e| {
+                    let priority = e.priority_slider.or_else(|| {
+                        if e.priority_score > 0.0 {
+                            Some(e.priority_score.round() as i32)
+                        } else {
+                            None
+                        }
+                    });
+                    let context = e
+                        .selection_context
+                        .as_ref()
+                        .and_then(|v| v.get("context"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    json!({
+                        "id": e.id,
+                        "text": e.content,
+                        "url": e.source_url.unwrap_or_else(|| normalized_url.clone()),
+                        "title": e.page_title.unwrap_or_else(|| doc.title.clone()),
+                        "color": e.highlight_color,
+                        "tags": e.tags,
+                        "priority": priority,
+                        "context": context,
+                        "timestamp": e.date_created.to_rfc3339(),
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "success": true,
+                    "document_id": doc.id,
+                    "extracts": items,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "success": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_delete_browser_extract(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.repo.delete_extract(&id).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "success": true }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "success": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 fn build_extension_selection_context(
@@ -2645,8 +2733,11 @@ fn is_public_browser_extension_endpoint(path: &str, method: &axum::http::Method)
         || (path == "/ai/process" && method == axum::http::Method::POST)
         || (path == "/ai/status" && method == axum::http::Method::GET)
         || (path == "/ai/image-occlusion" && method == axum::http::Method::POST)
+        || (path == "/ai/mirage-clip" && method == axum::http::Method::POST)
         || (path == "/api/image-registry/ingest" && method == axum::http::Method::POST)
         || (path == "/api/theme" && method == axum::http::Method::GET)
+        || (path == "/api/browser-sync/extracts" && method == axum::http::Method::GET)
+        || (path.starts_with("/api/browser-sync/extracts/") && method == axum::http::Method::DELETE)
 }
 
 /// Bounds the *decoded* image. Mirrored in `browser_extension/shared.js` as
@@ -2823,6 +2914,137 @@ async fn handle_image_occlusion_request(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MirageClipRequest {
+    image_base64: String,
+    mime_type: Option<String>,
+    file_name: Option<String>,
+    source_url: Option<String>,
+    title: Option<String>,
+    document_id: Option<String>,
+    note: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+/// Visual Clipper endpoint for canvas-rendered or non-selectable browser pages
+/// (Kindle Cloud Reader, Google Books, slide decks). Decodes the viewport
+/// screenshot, runs Mirage locally, and saves a structured extract with
+/// reading-order OCR text and cropped figure assets.
+async fn handle_mirage_clip_request(
+    State(state): State<ServerState>,
+    Json(payload): Json<MirageClipRequest>,
+) -> Response {
+    let raw_b64 = payload
+        .image_base64
+        .split_once(',')
+        .map(|(_, rest)| rest)
+        .unwrap_or(payload.image_base64.as_str());
+    let bytes = match general_purpose::STANDARD.decode(raw_b64.as_bytes()) {
+        Ok(b) if !b.is_empty() && b.len() <= IMAGE_OCCLUSION_DECODED_MAX_BYTES => b,
+        Ok(_) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Clipped screenshot must be between 1 byte and 7 MB",
+            )
+        }
+        Err(_) => {
+            return error_response(StatusCode::BAD_REQUEST, "Invalid base64 screenshot payload")
+        }
+    };
+
+    let target_doc_id = if let Some(doc_id) = payload
+        .document_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        doc_id.to_string()
+    } else {
+        let doc_title = payload
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Visual Clip")
+            .to_string();
+        let file_path = payload
+            .source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mirage://visual-clip")
+            .to_string();
+
+        match sqlx::query_scalar::<_, String>(
+            "SELECT id FROM documents WHERE file_path = ?1 LIMIT 1",
+        )
+        .bind(&file_path)
+        .fetch_optional(state.repo.pool())
+        .await
+        {
+            Ok(Some(existing_id)) => existing_id,
+            _ => {
+                let mut doc = Document::new(doc_title, file_path, FileType::Html);
+                doc.collection_id = resolve_browser_import_collection_id(&state.repo).await;
+                match state.repo.create_document(&doc).await {
+                    Ok(created) => created.id,
+                    Err(e) => {
+                        return error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("Failed to create target document: {}", e),
+                        )
+                    }
+                }
+            }
+        }
+    };
+
+    let engine = state.app_handle.state::<crate::vision::MirageEngine>();
+    match crate::commands::vision::snap_image_bytes_to_extract_inner(
+        bytes,
+        payload.mime_type,
+        payload.file_name,
+        target_doc_id,
+        payload.source_url,
+        payload.note,
+        payload.tags,
+        None,
+        &state.repo,
+        engine.inner(),
+    )
+    .await
+    {
+        Ok(res) => {
+            let _ = state.app_handle.emit(
+                "browser-sync://extract-saved",
+                json!({
+                    "extract_id": res.extract.id,
+                    "document_id": res.extract.document_id,
+                    "source_asset_id": res.source_asset_id,
+                }),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "success": true,
+                    "extract_id": res.extract.id,
+                    "document_id": res.extract.document_id,
+                    "source_asset_id": res.source_asset_id,
+                    "cropped_figure_asset_ids": res.cropped_figure_asset_ids,
+                    "scene": res.scene,
+                    "reading_order_text": res.reading_order_text,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Mirage visual clip failed: {}", e),
+        ),
+    }
+}
+
 /// Ingest an image captured by the browser extension, then hand the asset to
 /// the global desktop composer. Keeping this endpoint separate from the old
 /// `/ai/image-occlusion` route means browser capture never creates a partial
@@ -2950,6 +3172,7 @@ fn image_capture_context(payload: &ImageRegistryIngestPayload) -> Option<serde_j
         extension_version: payload.extension_version.clone(),
         tags: payload.tags.clone(),
         priority: None,
+        color: None,
         analysis: None,
         fsrs_data: None,
         test: None,
@@ -6219,6 +6442,7 @@ mod browser_import_persistence_tests {
             extension_version: None,
             tags: None,
             priority: None,
+            color: None,
             analysis: None,
             fsrs_data: None,
             test: Some(true),
@@ -6516,6 +6740,7 @@ mod x_thread_capture_tests {
             extension_version: None,
             tags: None,
             priority: None,
+            color: None,
             analysis: None,
             fsrs_data: None,
             test: Some(true),

@@ -35,7 +35,12 @@ import { useQueueStore } from "../../stores/queueStore";
 import { DaqeKnobPanel } from "../queue/DaqeKnobPanel";
 import { DaqeDecisionModelSettings } from "../queue/DaqeDecisionModelSettings";
 import { DecisionModelStatusLine } from "../queue/DecisionModelStatusLine";
-import type { DecisionModelStatus } from "../../lib/daqe/decisionModelProbe";
+import {
+  getDecisionObservationSnapshot,
+  subscribeDecisionObservation,
+  type DecisionModelStatus,
+} from "../../lib/daqe/decisionModelProbe";
+import { NO_DECISION_MODEL_ID } from "../../lib/daqe/decisionModelOptions";
 import { ReviewSettings } from "./ReviewSettings";
 import { applyPreset, type DaqePresetId } from "../../lib/daqe/presets";
 import type { DaqeKnobs } from "../../lib/daqe/knobs";
@@ -60,13 +65,32 @@ interface SmartQueuesSettingsProps {
 export function SmartQueuesSettings({
   settings: propSettings,
   onUpdateSettings: propOnUpdate,
-  decisionStatus = { configured: false },
+  decisionStatus: propDecisionStatus,
 }: SmartQueuesSettingsProps = {}) {
   const { t } = useI18n();
   const storeSmartQueue = useSettingsStore((s) => s.settings.smartQueue);
+  const scrollQueue = useSettingsStore((s) => s.settings.scrollQueue);
   const daqe = useSettingsStore((s) => s.settings.daqe);
   const updateSettingsCategory = useSettingsStore((s) => s.updateSettingsCategory);
   const applyRankSnapshot = useQueueStore((s) => s.applyRankSnapshot);
+  const observation = React.useSyncExternalStore(
+    subscribeDecisionObservation,
+    getDecisionObservationSnapshot,
+    getDecisionObservationSnapshot,
+  );
+  const decisionStatus: DecisionModelStatus = React.useMemo(() => {
+    if (propDecisionStatus) return propDecisionStatus;
+    const providerId = daqe.decisionModelProviderId;
+    const configured = Boolean(providerId && providerId !== NO_DECISION_MODEL_ID);
+    if (!configured) return { configured: false };
+    return observation.providerId === providerId
+      ? {
+          configured: true,
+          lastResult: observation.lastResult,
+          observedAt: observation.observedAt,
+        }
+      : { configured: true };
+  }, [propDecisionStatus, daqe.decisionModelProviderId, observation]);
 
   const autoRefresh = propSettings ? propSettings.autoRefresh : storeSmartQueue.autoRefresh;
   const refreshInterval = propSettings
@@ -167,12 +191,15 @@ export function SmartQueuesSettings({
               onPresetSelect={handlePresetSelect}
               onScheduleRerank={rerank}
             />
-
-            <SettingsSearchTarget id="smartQueue.decisionModel" label="Decision model" className="pt-4 border-t border-border/50">
-              <DaqeDecisionModelSettings onProviderChange={rerank} />
-            </SettingsSearchTarget>
           </>
         ) : null}
+      </section>
+
+      {/* ── Decision model (shared by Queue ranking and Smart Feeds) ──────── */}
+      <section className="bg-card border border-border rounded-xl p-5">
+        <SettingsSearchTarget id="smartQueue.decisionModel" label={t("daqeModel.title")}>
+          <DaqeDecisionModelSettings onProviderChange={rerank} />
+        </SettingsSearchTarget>
       </section>
 
       {/* ── Auto-refresh ──────────────────────────────────────────────────── */}
@@ -245,6 +272,36 @@ export function SmartQueuesSettings({
             </div>
           </div>
         ) : null}
+      </section>
+
+      {/* ── Scroll Mode Navigation ────────────────────────────────────────── */}
+      <section className="rounded-lg border border-border bg-card p-6">
+        <SettingsSearchTarget
+          id="smartQueue.wheelNavigation"
+          label="Mouse-wheel item navigation"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-sm font-medium text-foreground">
+                Mouse-wheel item navigation
+              </div>
+              <div className="text-xs text-muted-foreground mt-0.5">
+                Advance to the next or previous item when scrolling past content boundaries in Scroll Mode. Disable to scroll content without accidental topic advances.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              aria-label="Mouse-wheel item navigation"
+              checked={scrollQueue.wheelNavigationEnabled ?? true}
+              onChange={(e) =>
+                updateSettingsCategory("scrollQueue", {
+                  wheelNavigationEnabled: e.target.checked,
+                })
+              }
+              className="h-4 w-4 rounded border-border accent-primary cursor-pointer"
+            />
+          </div>
+        </SettingsSearchTarget>
       </section>
 
       {/* ── Review & Queue Ordering Settings ─────────────────────────────── */}

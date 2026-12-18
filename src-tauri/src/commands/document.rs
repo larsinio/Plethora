@@ -1,7 +1,6 @@
 //! Document commands
 
 use crate::algorithms::calculate_document_priority_score;
-use crate::commands::anna_archive::AnnaArchiveClient;
 use crate::database::Repository;
 use crate::error::{PlethoraError, Result};
 use crate::kindle_clippings;
@@ -104,7 +103,7 @@ fn build_youtube_thumbnail_url(video_id: &str) -> String {
 
 async fn resolve_cover_for_document(
     doc: &Document,
-    allow_anna: bool,
+    mark_fallback: bool,
 ) -> Result<(Option<String>, Option<String>)> {
     if let Some(url) = &doc.cover_image_url {
         return Ok((Some(url.clone()), doc.cover_image_source.clone()));
@@ -128,7 +127,7 @@ async fn resolve_cover_for_document(
             // In-process, ffmpeg-free extraction (lofty). Works on Android,
             // where no ffmpeg sidecar is bundled. Returns `None` for files
             // with no embedded cover (e.g. WAV, or MP3 without APIC), which
-            // then falls through to the online lookup below.
+            // then falls through to the local rendering fallback.
             if let Ok(Some((url, _mime))) =
                 processor::audio::extract_audio_cover_data_url(&doc.file_path)
             {
@@ -146,40 +145,7 @@ async fn resolve_cover_for_document(
         _ => {}
     }
 
-    if allow_anna
-        && matches!(
-            doc.file_type,
-            FileType::Pdf
-                | FileType::Epub
-                | FileType::Audio
-                | FileType::Markdown
-                | FileType::Html
-                | FileType::Other
-        )
-    {
-        let author = doc.metadata.as_ref().and_then(|meta| meta.author.clone());
-        let query = if let Some(author) = author {
-            format!("{} {}", doc.title, author)
-        } else {
-            doc.title.clone()
-        };
-
-        if !query.trim().is_empty() {
-            let client = AnnaArchiveClient::new();
-            if let Ok(results) = client.search_books(&query, 5).await {
-                if let Some(result) = results.into_iter().find(|item| {
-                    item.cover_url
-                        .as_ref()
-                        .map(|u| !u.is_empty())
-                        .unwrap_or(false)
-                }) {
-                    return Ok((result.cover_url, Some("anna".to_string())));
-                }
-            }
-        }
-    }
-
-    if allow_anna {
+    if mark_fallback {
         return Ok((None, Some("fallback".to_string())));
     }
 
@@ -251,6 +217,11 @@ async fn import_from_path(
     if kindle_clippings::is_kindle_clippings_path(path) {
         let documents =
             import_kindle_clippings_from_disk(&disk_path, collection_id.clone(), repo).await?;
+        for doc in &documents {
+            if doc.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                crate::commands::ai_learning::try_enqueue_document(app, &doc.id);
+            }
+        }
         if let Some(first) = documents.into_iter().next() {
             return Ok(first);
         }
@@ -287,6 +258,9 @@ async fn import_from_path(
     // (as the old code did) left the document unable to be re-opened.
     let stored_path = match file_type {
         FileType::Audio => copy_media_to_app_storage(app, &disk_path, "audio")?
+            .to_string_lossy()
+            .to_string(),
+        FileType::Epub => copy_media_to_app_storage(app, &disk_path, "documents")?
             .to_string_lossy()
             .to_string(),
         _ => disk_path.clone(),
@@ -344,6 +318,9 @@ async fn import_from_path(
     doc.cover_image_source = cover_source;
 
     let created = repo.create_document(&doc).await?;
+    if created.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        crate::commands::ai_learning::try_enqueue_document(app, &created.id);
+    }
 
     Ok(created)
 }
@@ -413,7 +390,13 @@ pub async fn import_document_multi(
     let disk_path = canonical.to_string_lossy().to_string();
 
     if kindle_clippings::is_kindle_clippings_path(&canonical) {
-        return import_kindle_clippings_from_disk(&disk_path, collection_id, &repo).await;
+        let docs = import_kindle_clippings_from_disk(&disk_path, collection_id, &repo).await?;
+        for doc in &docs {
+            if doc.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                crate::commands::ai_learning::try_enqueue_document(&app, &doc.id);
+            }
+        }
+        return Ok(docs);
     }
 
     // Non-Kindle file: reuse the single-doc path and wrap as a one-element vec
@@ -969,7 +952,7 @@ pub async fn set_document_cover(
         .filter(|s| !s.is_empty());
 
     if doc.cover_image_url.is_some() {
-        // Already has a cover (embedded/youtube/anna/rendered) — keep it.
+        // Already has a cover (embedded/youtube/rendered) — keep it.
         return Ok(Some(doc));
     }
 
@@ -988,6 +971,7 @@ pub async fn create_document(
     file_path: String,
     file_type: String,
     collection_id: Option<String>,
+    app: tauri::AppHandle,
     repo: State<'_, Repository>,
 ) -> Result<Document> {
     let file_type = match file_type.as_str() {
@@ -1004,6 +988,9 @@ pub async fn create_document(
 
     let doc = Document::with_collection(title, file_path, file_type, collection_id);
     let created = repo.create_document(&doc).await?;
+    if created.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        crate::commands::ai_learning::try_enqueue_document(&app, &created.id);
+    }
     Ok(created)
 }
 
@@ -1042,10 +1029,18 @@ pub async fn clear_document_category(id: String, repo: State<'_, Repository>) ->
 pub async fn update_document_content(
     id: String,
     content: String,
+    app: tauri::AppHandle,
     repo: State<'_, Repository>,
 ) -> Result<Document> {
     repo.update_document_content(&id, &content, None, None, None)
         .await?;
+    let _ = sqlx::query("UPDATE ai_index_state SET state = 'stale' WHERE document_id = ?1")
+        .bind(&id)
+        .execute(repo.pool())
+        .await;
+    if !content.trim().is_empty() {
+        crate::commands::ai_learning::try_enqueue_document(&app, &id);
+    }
     repo.get_document(&id)
         .await?
         .ok_or_else(|| crate::error::PlethoraError::NotFound(format!("Document {}", id)))
@@ -1148,45 +1143,8 @@ pub async fn extract_document_text(
                 .await
                 .ok()
                 .flatten();
-            let (transcript, segments_json) = match cached_transcript {
-                Some((t, s)) => (t, s),
-                None => {
-                    // Try to fetch it from YouTube
-                    let url_clone = doc.file_path.clone();
-                    let segments = tokio::task::spawn_blocking(move || {
-                        crate::youtube::extract_transcript(&url_clone, None)
-                    })
-                    .await
-                    .map_err(|e| {
-                        crate::error::PlethoraError::Internal(format!(
-                            "Failed to join transcript task: {}",
-                            e
-                        ))
-                    })?
-                    .map_err(crate::error::PlethoraError::Internal)?;
 
-                    let transcript = crate::youtube::build_transcript_text(&segments);
-                    let segments_json = serde_json::to_string(&segments).map_err(|e| {
-                        crate::error::PlethoraError::Internal(format!(
-                            "Failed to serialize transcript: {}",
-                            e
-                        ))
-                    })?;
-
-                    // Cache it
-                    let _ = repo
-                        .upsert_youtube_transcript(
-                            Some(&doc.id),
-                            &video_id,
-                            &transcript,
-                            &segments_json,
-                            crate::youtube::YOUTUBE_WORD_TIMINGS_VERSION,
-                        )
-                        .await;
-                    (transcript, segments_json)
-                }
-            };
-
+            let (transcript, segments_json) = cached_transcript.unwrap_or_default();
             if !transcript.is_empty() {
                 // If there are chapters, let's get them and build a structured transcript with chapters!
                 let chapters = repo.get_video_chapters(&doc.id).await.unwrap_or_default();
@@ -1308,8 +1266,17 @@ pub async fn delete_document(
     .fetch_all(repo.pool())
     .await
     .unwrap_or_default();
+    let pocket_edition_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM audio_editions WHERE source_document_id = ?1 AND provider = 'pocket'",
+    )
+    .bind(&id)
+    .fetch_all(repo.pool())
+    .await?;
 
     repo.delete_document(&id).await?;
+    for edition_id in pocket_edition_ids {
+        crate::commands::audio_editions::remove_pocket_audio_edition_files(&app, &edition_id);
+    }
 
     if !staged_section_paths.is_empty() {
         use tauri::Manager;
@@ -2491,17 +2458,39 @@ mod article_import_backend_tests {
 }
 
 /// Sweep unreferenced staged import files older than 24 hours from app_data_dir/imports/
-pub fn sweep_stale_staging_files(app: &tauri::AppHandle) {
+pub async fn sweep_stale_staging_files(app: &tauri::AppHandle, repo: &Repository) {
+    use std::collections::HashSet;
     use tauri::Manager;
     if let Ok(data_dir) = app.path().app_data_dir() {
         let imports_dir = data_dir.join("imports");
         if imports_dir.is_dir() {
+            // Collect all file_path references from documents so referenced imports are never deleted.
+            let referenced: HashSet<PathBuf> = sqlx::query_scalar::<_, String>(
+                "SELECT file_path FROM documents WHERE file_path IS NOT NULL AND file_path != ''",
+            )
+            .fetch_all(repo.pool())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|fp| {
+                let p = PathBuf::from(&fp);
+                let canon = std::fs::canonicalize(&p).ok();
+                [Some(p), canon].into_iter().flatten()
+            })
+            .collect();
+
             let cutoff =
                 std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
             if let Ok(entries) = std::fs::read_dir(&imports_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_file() {
+                        let canon = std::fs::canonicalize(&path).ok();
+                        if referenced.contains(&path)
+                            || canon.as_ref().is_some_and(|c| referenced.contains(c))
+                        {
+                            continue;
+                        }
                         if let Ok(meta) = path.metadata() {
                             if let Ok(modified) = meta.modified() {
                                 if modified < cutoff {

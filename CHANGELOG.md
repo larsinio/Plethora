@@ -1,5 +1,190 @@
 # Changelog
 
+## [3.16.0] - 2026-12-01
+
+### Added
+
+- **Learning Analytics workspace** — a unified learning activity ledger records reviews, guided sessions, and study time across all surfaces, with modality-aware active-learning-time accounting and durable guided-session persistence. A comprehensive analytics backend (aggregates, schema, repository layer) powers a redesigned Analytics dashboard with session history, insights panels, a filter bar, metric tooltips, and a privacy-respecting export panel.
+- **Diagnostics system** — unified diagnostics infrastructure with a frontend client and monitoring, instrumentation of media and learning subsystems, and a new Diagnostics settings tab and dashboard (incident history, performance dashboards). Ships with developer and user guides.
+- **Theme Studio** — replaces the legacy customizer with a full studio for building and editing themes.
+- **Theme Gallery upgrade** — collections and portable theme packages: export and share complete themes.
+- **Semantic theme engine v2** — new schema and token resolution, dynamic adaptive themes with a modifier engine, and a layered scene animation runtime.
+- **Knowledge Universe theme** — a data-driven theme visualizing your library.
+- **Immersive and productivity theme collections** — bundled artwork, performance governor presets, and ambient soundscapes.
+- **Smart Feeds** — launch scroll mode directly from smart feeds, and choose 1-day or 3-day freshness windows.
+- **Assistant** — quote Assistant replies as grounded follow-up context, and clear the reader selection when a pinned selection is cleared.
+- **Review on mobile** — a mobile extract rating dock, card tools sheet, and TTS playback footer.
+- **Pocket TTS** — hardened spoken-word follow and DOM speech extraction.
+- **Theme validation** — end-to-end unit, visual, and security tests for the theme system.
+
+### Fixed & Improved
+
+- **Import** — drop decorative chrome images and preserve inline pixel sizing on import; use a surface-container-high background in the Arxiv dialog. 
+- **Review** — suspending a card from a session now advances immediately.
+- **Android** — prevent a LiteRT startup crash when an incompatible GGUF embedding model is present.
+
+## [3.15.0] - 2026-11-29
+
+### Added
+
+- **Pocket TTS native runtime** — the app now bundles a verified, checksummed native TTS runtime provisioned at build time, replacing the old Python sidecar. Speech synthesis runs fully offline, in-process, with no external interpreter to install or maintain.
+- **Pocket TTS model and voice catalog** — choose from 26 downloadable models across seven languages (English, French, German, Spanish, Italian, Portuguese, Dutch), including compact 1.9M, 6.9M, and 18.2M parameter English variants, reward-tuned and 24-layer snapshots, and dated revisions. 27 voices ship in the catalog with managed, verified downloads; import your own voice recordings to clone a custom voice with preview.
+- **Pocket TTS narration** — narrate reading sessions and generate audio editions with the new pocket models, with per-model/per-voice provenance recorded on every audio edition.
+- **Learning system foundation** — canonical learning state and events with sync integration, a persistent 5D learner competency model with the Atlas inspector, unified learning goals with deadline feasibility, a resumable heterogeneous session runtime, and DAQE candidate orchestration with baselines.
+- **Adaptive progression** — competency-based adaptive curricula, evidence-driven grading with dimension remediation, a deterministic learning coach with settings search, an extensible activity registry with templates, and optional motivational systems with reading goals.
+- **Redesigned Today dashboard** — a new learning dashboard workspace, consolidated learning destinations, and a universal workspace launcher.
+- **Study Mode workspace** — a source-grounded learning workspace with playable lesson media, a contextual tutor and concept map, adaptive practice and progress tracking, and source-scoped persistence.
+- **Guided sessions** — time-aware session orchestration with timed surface adapters.
+- **Queue-scroll improvements** — reuse an existing scroll tab instead of opening duplicates, and keep popovers inside the viewport.
+- **Podcast tuning** — refined ad detection and playback, plus normalized transcript timestamps.
+- **Assistant** — summarize saved flashcard types.
+- **Database reliability** — immediate write transactions with busy retry and shared busy timeouts across backup, restore, and legacy imports.
+- **Pocket TTS platform qualification** — new benchmarking tooling and published platform benchmarks for the pocket TTS runtime.
+
+### Fixed & Improved
+
+- **SM algorithm (precision) fixes** — the SM-19 (M3) scheduler now initializes first reviews binary-faithfully (fresh items skip the matrix path and no longer mutate shared matrices), derives retrievability from M3's own stability instead of the Arena's previous interval, and preserves the final ensemble interval; the SM-20 (M4) per-user optimizer now fits by monotone coordinate descent with the Expert 2 prediction bounded in `(0, 1]`. SM-19/SM-20 behavior in the Arena now matches the decoded reference binary and produces honest fitted parameters.
+- **Review reliability** — autosave preserves extract content, images, and notes; scroll-mode review prunes rated items and skips rescheduled cards on reopen.
+- **AI robustness** — improved structured-output recovery, sized reasoning-model output budgets, and configured managed Laya model routing for DAQE.
+- **TTS lifecycle** — the Sherpa worker shuts down cleanly on engine drop.
+- **Startup** — retry stalled tabs and viewer chunks on launch.
+- **Benchmark gate** — stale baselines refreshed for improved hot paths.
+
+## [3.14.1] - 2026-11-26
+
+### Added
+
+- **Customizable dashboard** — configure a personal widget layout and quick actions, with focus timer, streak goals, queue, pinned documents, saved queues, and scratchpad widgets.
+- **Sleep and health export imports** — import Apple Health, Garmin, Oura, WHOOP, Google/Fitbit, Samsung Health, Withings, RingConn, Polar, Plethora JSON, and mapped CSV exports or supported archives. Imports include provider detection, preview, progress and cancellation, provenance, safe reimport/reconciliation, and optional watched folders; aggregate-only sleep stages remain aggregate data and new records flow into sleep and learning insights.
+- **Language Learning workspace** — discover the new guided workspace with onboarding, vocabulary management, assessments, content recommendations, language packs, practice, and analytics; surfaces use shared theme tokens and support six languages.
+- **Language practice in readers and media** — add multilingual adapters, dictionary Peek and lookup history, translation, reading assistance, sentence-aligned original-audio replay, and practice entry points across supported readers, queues, transcripts, and video. Preserve original-media ranges when sending language material to flashcard creation and practice.
+- **Learner-aware tutoring and speaking** — personalize tutor guidance from learner context, add capability-gated voice conversations, and manage durable tutor sessions with resume, delete, clear, and export actions.
+- **Language-linked study plans** — optionally connect a language profile to a study plan and generate evidence-based gap recommendations.
+- **Library and review workflows** — search extracts across libraries, manage saved views with delete and undo plus cross-tab sync, and pin or highlight source context in review before creating an extract.
+- **Smarter RSS curation** — add local Laya decision controls and token-aware multi-passage classification for Smart Feeds.
+- **Podcast ad skipping** — detect ad intervals and skip them during playback.
+- **Scroll-mode editing and navigation** — insert images into extracts and configure horizontal-wheel page navigation.
+- **Progressive transcript rendering** — render long transcripts incrementally so large media sessions remain responsive.
+
+### Fixed & Improved
+
+- **Review and scheduling consistency** — synchronize scheduled-review state and undo across review modes; preserve scroll-mode ratings, bulk deletion, and tags; persist interval modifiers and item identity; and validate language-source provenance when saving.
+- **Saved views and PDF highlights** — repair saved-view handling and align PDF highlights with the correct source text; keep saved-view updates synchronized across tabs.
+- **Import, indexing, and model diagnostics** — persist EPUB import paths, harden AI indexing, stabilize curriculum preflight and Mirage Vision FFI probing, and explain missing or unpulled embedding models with an Ollama warning.
+- **Reading and assistant rendering** — unify rich-text list indentation and fix assistant math rendering.
+- **Language privacy and playback** — require consent before cloud speech recognition and improve subtitle controls and replay reliability.
+- **Command-palette actions** — keep Study Plan selection actions unique and in a stable order; include the Language Learning destination.
+- **Startup and build reliability** — use one lazy-view cache with bounded boot prefetch, share the Cargo job policy in Tauri development builds, and provision the macOS Cactus library with the required loading entitlement.
+- **Benchmark stability** — fold startup-timeline benchmark results into a scalar sink so repeated measurements do not grow an allocation array or incur avoidable garbage-collection noise.
+- **Android wearable-import builds** — compile the local folder picker only for desktop targets while retaining the explicit unsupported response on Android and iOS.
+
+## [3.14.0] - 2026-11-26
+
+### Added
+
+- **Customizable dashboard** — configure a personal widget layout and quick actions, with focus timer, streak goals, queue, pinned documents, saved queues, and scratchpad widgets.
+- **Sleep and health export imports** — import Apple Health, Garmin, Oura, WHOOP, Google/Fitbit, Samsung Health, Withings, RingConn, Polar, Plethora JSON, and mapped CSV exports or supported archives. Imports include provider detection, preview, progress and cancellation, provenance, safe reimport/reconciliation, and optional watched folders; aggregate-only sleep stages remain aggregate data and new records flow into sleep and learning insights.
+- **Language Learning workspace** — discover the new guided workspace with onboarding, vocabulary management, assessments, content recommendations, language packs, practice, and analytics; surfaces use shared theme tokens and support six languages.
+- **Language practice in readers and media** — add multilingual adapters, dictionary Peek and lookup history, translation, reading assistance, sentence-aligned original-audio replay, and practice entry points across supported readers, queues, transcripts, and video. Preserve original-media ranges when sending language material to flashcard creation and practice.
+- **Learner-aware tutoring and speaking** — personalize tutor guidance from learner context, add capability-gated voice conversations, and manage durable tutor sessions with resume, delete, clear, and export actions.
+- **Language-linked study plans** — optionally connect a language profile to a study plan and generate evidence-based gap recommendations.
+- **Library and review workflows** — search extracts across libraries, manage saved views with delete and undo plus cross-tab sync, and pin or highlight source context in review before creating an extract.
+- **Smarter RSS curation** — add local Laya decision controls and token-aware multi-passage classification for Smart Feeds.
+- **Podcast ad skipping** — detect ad intervals and skip them during playback.
+- **Scroll-mode editing and navigation** — insert images into extracts and configure horizontal-wheel page navigation.
+- **Progressive transcript rendering** — render long transcripts incrementally so large media sessions remain responsive.
+
+### Fixed & Improved
+
+- **Review and scheduling consistency** — synchronize scheduled-review state and undo across review modes; preserve scroll-mode ratings, bulk deletion, and tags; persist interval modifiers and item identity; and validate language-source provenance when saving.
+- **Saved views and PDF highlights** — repair saved-view handling and align PDF highlights with the correct source text; keep saved-view updates synchronized across tabs.
+- **Import, indexing, and model diagnostics** — persist EPUB import paths, harden AI indexing, stabilize curriculum preflight and Mirage Vision FFI probing, and explain missing or unpulled embedding models with an Ollama warning.
+- **Reading and assistant rendering** — unify rich-text list indentation and fix assistant math rendering.
+- **Language privacy and playback** — require consent before cloud speech recognition and improve subtitle controls and replay reliability.
+- **Command-palette actions** — keep Study Plan selection actions unique and in a stable order; include the Language Learning destination.
+- **Startup and build reliability** — use one lazy-view cache with bounded boot prefetch, share the Cargo job policy in Tauri development builds, and provision the macOS Cactus library with the required loading entitlement.
+- **Benchmark stability** — fold startup-timeline benchmark results into a scalar sink so repeated measurements do not grow an allocation array or incur avoidable garbage-collection noise.
+
+## [3.13.0] - 2026-11-23
+
+### Added
+
+- **PDF Reader Overhaul: Thumbnails, Spread Layouts, Rotation & Navigation History** — Added a virtualized page thumbnail sidebar (`PdfPageThumbnails`), view controls (`PdfViewControls`) for continuous, single-page, two-page spread, and cover-spread layouts with LTR/RTL reading order and view rotation, persistent zoom mode/scale, embedded PDF link navigation, and verified back/forward navigation history (`PdfNavigationHistory`) across fixed and reflow modes.
+- **PDF Annotations Panel & Text/Region Markup** — Added `PdfAnnotationsPanel` and `pdfTextMarks` supporting highlight, underline, strikethrough, note, rectangle, ellipse, ink, free-text, and stamp markups with customizable colors, inline editing, and visual regression coverage.
+- **PDF File Operations, Export & Print** — Added `PdfFileActions` and backend `lopdf` structural operations to export selected or reordered pages, crop margins, rotate pages into a saved copy (`PdfSaveRotatedCopyButton`), extract text or HTML, and print pages, alongside mobile PDF backend commands.
+- **PDF Semantic Indexing & Grounded Assistant Citations** — Integrated PDF semantic projection, chunking, and FTS/embedding indexing with outline- and page-grounded assistant context (`pdfOutlineContext`, `pdfAssistantEvidence`) and clickable verified page citations (`PdfAssistantCitations`) that jump directly to the cited page.
+- **Animated Image Theme Backgrounds** — Import GIFs as animated theme backgrounds using a dedicated Rust/WASM GIF decoder (`gif-decoder.wasm`), frame composition, flash-risk preflight checks, desktop theme persistence, and smooth animated playback.
+- **AI Smart RSS Feeds & Local Laya Decision Runtime** — Added AI-curated Smart RSS Feeds supporting local, hybrid, and cloud curation with Laya typed classification decisions, managed local Laya server setup in Settings, pinned tokenizer/checkpoint integrity verification, and benchmarked local decision models.
+- **Streaming LLM Responses & Generation Stages** — Streamed LLM responses token-by-token with live generation stage indicators across chat surfaces and reliable final-chunk flushing on completion.
+- **Zoomable Embedded Image Viewer** — Click embedded images in documents and RSS article views (`RSSReader`, `RSSFullContentView`, `RSSScrollMode`, `StoryView`) to open a zoomable `EmbeddedImageViewer` modal with system-color-adaptive controls and backdrop/Escape dismissal.
+- **YouTube Playlist Import, Transcript Export & Persistent Podcast Chat** — Select specific videos from YouTube playlists in the command palette, perform block-level transcript actions with multi-format export, and preserve podcast transcript assistant conversations across navigation and app reloads.
+- **Dashboard Quick Review, Split-Screen Toolbar & Queue Audio Feedback** — Powered dashboard quick review with due cards, added middle-click on toolbar buttons to open items in split screen, added rating confirmation sounds in the study queue, and refined desktop/dashboard interactions.
+- **Mobile RSS Pull-to-Refresh** — Added pull-to-refresh gestures with haptic feedback to mobile RSS feeds and articles.
+- **Plethora Capture 1.17.0** — Hardened link and page saving in the browser extension with queued fallbacks and status toasts.
+
+### Fixed & Improved
+
+- **PDF Selection Menu, Reading Position & Translations** — Enabled the text-selection action menu on PDFs, retained reading position across reloads, and added PDF viewer and annotation translations across all 6 locales (`en`, `de`, `es`, `fr`, `ja`, `zh`).
+- **Search & Command Palette Extract Retrieval** — Added scored `LIKE` fallback with primary hits for extract search, included unassigned documents in collection filters, and returned standalone extract results in the command palette's in-memory fallback.
+- **Stability, Tab Preloading & Database Integrity** — Recovered lazy-loaded views on failure, isolated reader stats, preloaded tab chunks earlier for faster tab switching, and kept extract graph writes transactional.
+- **Build & Documentation** — Relocated Cargo temporary files in Linux build scripts when needed, refreshed the README for v3.12+ features, and documented Socket Firewall (`sfw`) usage in `AGENTS.md`.
+
+## [3.12.0] - 2026-11-20
+
+### Added
+
+- **Sleep Tracking & Learning Insights Dashboard** — Dedicated Learning Insights tab with an interactive multi-month Sleep Chart, biological wake-date anchoring, sleep stage visualization (Deep, REM, Light, Awake), and study session overlays mapping flashcard reviews and reading directly against sleep blocks.
+- **Circadian modeling & Sleep Regularity Index (SRI)** — Track day-to-day sleep schedule consistency with SRI, simulate homeostatic sleep pressure and circadian alertness via the Borbély two-process model to identify peak learning windows, and monitor autonomic recovery with overnight HRV (RMSSD and SDNN) and resting heart rate.
+- **Memory performance & FSRS-7 recall residuals** — Quantify how sleep duration and architecture impact memory by comparing observed flashcard recall against FSRS-7 predictions, controlling for time-of-day circadian rhythms, card difficulty, and study workload with day-clustered bootstrap confidence intervals and Benjamini-Hochberg FDR control.
+- **Evidence Inspector & Study Plan health insights** — Inspect statistical confidence, sample sizes, and limitations for every personal pattern, with embedded health cards in Study Plan progress and home views advising on sleep-informed pacing and readiness.
+- **Wearable connections & device priority** — Native mobile bridges for Apple HealthKit (iOS) and Android Health Connect, direct OAuth 2.0 PKCE connectors for Oura Ring, WHOOP, and Google Health (Fitbit / Pixel Watch), and configurable provider priority ordering to resolve multi-device overlaps.
+- **Manual sleep logging, sample data & encrypted backups** — Log sleep manually with quality ratings and optional stages, explore features via an interactive synthetic dataset, and import or export records via Apple Health XML, CSV, JSON, or passphrase-encrypted bundles (`.plethora-health.enc`).
+- **Local-first Health Vault privacy** — Health telemetry resides in a physically isolated on-device SQLite database (`health.db`) with strict zero-cloud and zero-AI egress guarantees, plus complete vault wiping and compaction under Settings.
+- **Comprehensive handbook documentation in 6 locales** — Documented all sleep tracking, wearable integrations, circadian analytics, and privacy guarantees across English, German, Spanish, French, Japanese, and Simplified Chinese.
+
+### Fixed & Improved
+
+- **PDF triple-click paragraph selection & column-gap boundary** — Updated multi-click selection in `PDFViewer` and `pdfCharLayout` (`paragraphRangeAtPdfCaret`, `lineRangeAtPdfCaret`) so triple-clicking selects full paragraphs without crossing column gutters or diagrams.
+- **Study plan generation test assertions** — Aligned curriculum coordinator and pinned task assertions across study plan generation suites.
+
+## [3.11.0] - 2026-11-19
+
+### Added
+
+- **PDF image region detection & save overlay** — Automatically detect embedded image regions on PDF pages (`pdfImageRegions`) and display an interactive `ImageSaveOverlay` to save or extract PDF figures.
+
+### Fixed & Improved
+
+- **SumatraPDF-style geometric PDF text selection** — Added character-level geometric layout (`pdfCharLayout`), improved CJK word spacing, and optimized Windows PDF rendering and selection performance.
+- **Right-click text selection menu on OCR & fixed PDFs** — Fixed context menu handling in `PDFViewer` and `DocumentViewer` so right-clicking selected text reliably opens the selection menu on OCR and fixed-layout PDFs.
+- **PDF triple-click paragraph selection & column-gap boundary** — Updated multi-click selection in `PDFViewer` and `pdfCharLayout` (`paragraphRangeAtPdfCaret`, `lineRangeAtPdfCaret`) so triple-clicking selects the whole paragraph instead of crossing column gutters or diagrams.
+
+## [3.10.0] - 2026-11-18
+
+### Added
+
+- **Custom OKLCH image-to-theme creator** — Upload any image to automatically generate a balanced, accessible OKLCH color theme (`ImageThemeModal`), with live preview, mobile WebView file-upload support, and fuzzy search in the Theme Gallery.
+- **Knowledge Atlas, Directory View & Context Inspector** — Redesigned the Knowledge Graph with a Knowledge Atlas, hierarchical Directory View, and a Context Inspector for exploring connected concepts and sources.
+- **Settings Integrations master-detail redesign** — Rebuilt the Settings Integrations tabs into a responsive master-detail layout for cleaner navigation across desktop and mobile.
+- **Guided Reading Trails & Study Queue checks** — Added an end-to-end guided study trail pipeline with a `StudyQueueView`, `GuidedReadingPanel` navigation, and inline multiple-choice comprehension checks.
+- **Cactus Compute Mirage vision engine** — Integrated the Mirage vision engine across document ingestion, image occlusion, FTS5 full-text search, and the browser clipper.
+- **Instant local media playback & HLS streaming** — Added instant local media playback and HTTP Live Streaming (HLS) support for smoother video and audio scrubbing.
+- **Mobile Assistant chat & history** — Added New Chat and Recent Chat History support to the mobile assistant.
+- **Mouse & wheel navigation across views** — Support mouse back/forward buttons globally across views, horizontal wheel page turning in the reader, and EPUB iframe mouse navigation.
+- **Right-click context menus** — Added right-click context menus across all dashboard elements and audiobook cards.
+- **Plethora Capture 1.16.0** — Persisted highlights and smart-tag extracts in the browser extension with upgraded priority UX.
+
+### Fixed & Improved
+
+- **Startup & document loading performance** — Accelerated app launch and streamlined the startup lifecycle, added `epub_server` for instant document/EPUB loading, batched query embeddings with precomputed corpus analysis for study trails, and added a scoped document lexical fast-path for retrieval.
+- **Video playback & transcription** — Preserved and flushed initial seek positions across HLS and compatibility streams, auto-hid controls on mouse inactivity, added CORS headers to HLS stream routes, cached X/Twitter videos with inline transcription, and supported Cactus Whistle (`Needle`) in `generate_video_transcript`.
+- **DAQE & decision-model ranking** — Wired Clef and decision-model ranking and added the Gemini decision model.
+- **Assistant & study plans** — Persisted assistant panel conversations to SQLite with unified video/document keys, isolated text selection/context menus/scroll position, allowed resuming study plan generation jobs after reviewing updated model/embedding configs, and fixed mobile button wrapping and theme-aware surface tokens.
+- **EPUB, PDF & HTML reading** — Resolved relative section resource URLs with local server CSP support in EPUBs, clipped PDF passage highlights, and supported converted HTML views.
+- **UI layering, themes & shortcuts** — Fixed Theme Gallery and modal layering (`ResponsiveDialogSheet` on mobile), prevented preview/revert flicker loops in `ImageThemeModal`, clamped off-screen menus, wired default keybindings through `useShortcutStore`, and hid mobile-only settings on desktop.
+- **Android & Linux packaging** — Preserved `RustWebChromeClient` file chooser when hooking permissions on Android, updated the Android launcher icon to a transparent bird-only icon, and updated the Linux AppImage packaging script and tests.
+- **Handbook documentation** — Documented guided reading trails, media streaming, Mirage vision, and UX overhaul features/shortcuts across all 6 locales.
+
 ## [3.9.0] - 2026-11-15
 
 ### Added
@@ -2744,7 +2929,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Minimap** — a 180×120px overview canvas in the bottom-left corner with a viewport rectangle and click-to-navigate. Toggleable via a toolbar button, visible by default when the graph has more than 50 nodes.
   - **Search-with-zoom** — typing in the search box auto-zooms the viewport to frame matching nodes after a 300ms debounce. A reset-view button appears during active search.
   - **Edge proximity blending** — overlapping edges render with reduced opacity to cut visual noise in dense regions.
-- **Precision algorithm scheduling** — added Plethora Precision as a first-class algorithm option across desktop and browser-backed review flows, with native Rust and TypeScript implementations based on a 5-model ensemble with online weight learning.
+- **Precision algorithm scheduling** — added SM-20 as a first-class algorithm option across desktop and browser-backed review flows, with native Rust and TypeScript implementations based on a 5-model ensemble with online weight learning.
 - **Precision transparency** — review transparency, inspector, preview-interval, item-detail, and zen-review surfaces now understand Precision state and display stability, difficulty, retrievability, repetitions, lapses, and forget-curve behavior when Precision is active.
 
 ### Changed
