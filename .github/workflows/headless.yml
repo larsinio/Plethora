@@ -324,7 +324,30 @@ jobs:
             $funnelNote = ' (this build has no funnel commands)'
           }
 
-          "Smoke test passed: $($tools.Count) MCP tools, $($added.articles_added) articles from the test feed$httpNote$funnelNote." |
+          # Seeds: an import, a folder filter, a replacement from stdin, a refused file, a drop.
+          if ($help -match 'taste import') {
+            $seedFile = Join-Path $env:RUNNER_TEMP 'smoke/seeds.jsonl'
+            $seedLines = '{"value":"commit","weight":0.5}' + "`n" + '{"value":"Ünïcode Name","folder":"other-*"}' + "`n"
+            [IO.File]::WriteAllText($seedFile, $seedLines, [Text.UTF8Encoding]::new($true))
+            $imported = Invoke-Headless @('taste', 'import', $seedFile, '--source', 'smoke', '--folder', 'smoke') | ConvertFrom-Json
+            if ($imported.imported -ne 2 -or $imported.replaced -ne 0) { throw "taste import failed: $($imported | ConvertTo-Json -Compress)" }
+            $seeded = Invoke-Headless @('picks', 'smoke', '--days', '60') | ConvertFrom-Json
+            if ($seeded.seeds_applied -ne 1) { throw "picks applied $($seeded.seeds_applied) seeds to the folder, expected 1" }
+            $listed = @(Invoke-Headless @('taste', 'seeds') | ConvertFrom-Json)
+            if ($listed.Count -ne 1 -or $listed[0].seeds -ne 2) { throw "taste seeds: $($listed | ConvertTo-Json -Compress)" }
+            $replaced = '{"value":"replaced"}' | & $exe --db $db taste import - --source smoke | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $replaced.replaced -ne 2) { throw "taste import from stdin failed: $($replaced | ConvertTo-Json -Compress)" }
+            Set-Content -Path $seedFile -Value '{"value":"x","weight":7}'
+            Invoke-Headless @('taste', 'import', $seedFile, '--source', 'smoke') 1 | Out-Null
+            if ((Invoke-Headless @('taste', 'seeds', 'smoke') | ConvertFrom-Json).seeds[0].value -ne 'replaced') { throw "a refused file changed the seeds" }
+            $dropped = Invoke-Headless @('taste', 'drop', 'smoke') | ConvertFrom-Json
+            if ($dropped.dropped -ne 1) { throw "taste drop: $($dropped | ConvertTo-Json -Compress)" }
+            $seedNote = ', seeds: import, folder filter, stdin replace, refusal and drop'
+          } else {
+            $seedNote = ''
+          }
+
+          "Smoke test passed: $($tools.Count) MCP tools, $($added.articles_added) articles from the test feed$httpNote$funnelNote$seedNote." |
             Out-File $env:GITHUB_STEP_SUMMARY -Append
           # The runner ends a pwsh step with the last native exit code, and the
           # last check above deliberately makes the exe exit 1. Every failure
