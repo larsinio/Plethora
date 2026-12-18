@@ -33,7 +33,7 @@ What comes in, and how it lands sorted.
 Ranking what came in against what the owner likes, slice by slice.
 
 - `rate <item> up|down`: a rating from any outlet, kept as the library's own, so a thumbs-down on a post lowers that author and feed next time.
-- Seeds from what the owner keeps and plays: `taste import FILE` reads weighted names (artists, directors, games) exported by tools outside this repo, each scoped to one folder, kept apart from hand-made rules and replaced whole on the next import of the same source. The lists stay in the local library and are never committed here.
+- Seeds from what the owner keeps and plays: `taste import FILE` reads weighted names (artists, directors, games) exported by tools outside this repo, each scoped to a folder or a prefix of folders, kept apart from hand-made rules, never outweighing one, and replaced whole on the next import of the same source. The lists stay in the local library and are never committed here. — SHIPPED
 - `taste like|dislike <author|title|tag|feed> <value>`: the app's own feed rules from the command line, so the same rules rank in the app and headless. — SHIPPED
 - `picks <folder> --outlet <name>`: the slice's items from the last few days, ranked by the like/dislike rules and the app's thumbs, anything thumbed down or ruled net-negative left out, the same story from two feeds shown once, as JSON with the rules that lifted each one; `sent <outlet> <ids>` marks what went out, and that outlet is never handed it again. — SHIPPED
 
